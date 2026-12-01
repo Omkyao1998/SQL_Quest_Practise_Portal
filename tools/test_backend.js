@@ -157,5 +157,15 @@ call(L, { action: "board", token: lt });
 ok(b1.rows.length === 1 && L.__sheets.Students.fullReads === r0, "leaderboard served from a 30-second cache");
 call(L, { action: "studentLogin", roll: "L7", pin: "2222" });
 ok(call(L, { action: "board", token: lt }).rows.length === 2, "cache refreshes when a new student joins");
+// ---- hashes must never look like formulas (Sheets would store #ERROR!) ----
+const H = makeContext();
+const ha = call(H, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
+call(H, { action: "rosterAdd", token: ha.token, rows: Array.from({ length: 400 }, (_, i) => ({ roll: "H" + i, name: "Hash " + i })) });
+let loginsOk = 0; for (let i = 0; i < 400; i++) if (call(H, { action: "studentLogin", roll: "H" + i, pin: "13579" }).ok && call(H, { action: "studentLogin", roll: "H" + i, pin: "13579" }).ok) loginsOk++;
+for (let i = 0; i < 40; i++) call(H, { action: "facultyAdd", token: ha.token, username: "fac" + i, name: "F" + i, password: "Pass@" + i + "xyz" });
+let facOk = 0; for (let i = 0; i < 40; i++) if (call(H, { action: "facultyLogin", username: "fac" + i, password: "Pass@" + i + "xyz" }).ok) facOk++;
+const broken = Object.values(H.__sheets).reduce((n, sh) => n + sh.rows.flat().filter(v => v === "#ERROR!").length, 0);
+ok(loginsOk === 400 && facOk === 40 && broken === 0, "400 students and 40 faculty can all log in again; no #ERROR! cells (" + loginsOk + "/" + facOk + "/" + broken + ")");
+ok(call(H, { action: "studentUpdate", token: ha.token, roll: "H1", name: "Asha", batch: "-B" }).ok && H.__sheets.Students.rows.find(r => r[0] === "H1")[2] !== "#ERROR!", "text starting with - or + never becomes a broken formula");
 console.log(fails ? fails + " FAILED" : "ALL PASSED");
 process.exit(fails ? 1 : 0);

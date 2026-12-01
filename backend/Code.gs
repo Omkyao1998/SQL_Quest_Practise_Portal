@@ -567,10 +567,10 @@ function table_(name) {
   return {
     all: () => rows,
     find: (k, v) => rows.find(r => String(r[k]) === String(v)) || null,
-    append: (o) => { const arr = head.map(h => o[h] === undefined ? "" : o[h]); sh.appendRow(arr); const n = Object.assign({ _row: rows.length + 2 }, o); rows.push(n); return n; },
+    append: (o) => { const arr = head.map(h => cell_(o[h])); sh.appendRow(arr); const n = Object.assign({ _row: rows.length + 2 }, o); rows.push(n); return n; },
     update: (r, patch) => {
       Object.keys(patch).forEach(k => r[k] = patch[k]);
-      sh.getRange(r._row, 1, 1, head.length).setValues([head.map(h => r[h] === undefined ? "" : r[h])]);
+      sh.getRange(r._row, 1, 1, head.length).setValues([head.map(h => cell_(r[h]))]);
     },
     removeWhere: (fn) => {            // deletes matching rows bottom-up so row numbers stay valid
       const hit = rows.filter(fn).sort((a, b) => b._row - a._row);
@@ -589,7 +589,7 @@ function rowByKey_(name, key) {                // one row by first-column key, r
   if (row < 0) return null;
   const vals = sh.getRange(row, 1, 1, head.length).getValues()[0], obj = {};
   head.forEach((h, j) => obj[h] = vals[j] === undefined ? "" : vals[j]);
-  return { obj, update: (patch) => { Object.keys(patch).forEach(k => obj[k] = patch[k]); sh.getRange(row, 1, 1, head.length).setValues([head.map(h => obj[h] === undefined ? "" : obj[h])]); } };
+  return { obj, update: (patch) => { Object.keys(patch).forEach(k => obj[k] = patch[k]); sh.getRange(row, 1, 1, head.length).setValues([head.map(h => cell_(obj[h]))]); } };
 }
 
 function token_(user, role) {
@@ -618,10 +618,11 @@ function keepAnAdmin_(t, r, patch) {
   const admins = t.all().filter(x => x.username !== r.username && x.role === "admin" && x.status !== "disabled").length;
   if (r.role === "admin" && r.status !== "disabled" && !(after.role === "admin" && after.status !== "disabled") && admins === 0) throw new Error("At least one active admin must remain");
 }
-function hash_(s) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s + "|" + (prop_("SECRET") || ""))); }
+function hash_(s) { return "h:" + Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s + "|" + (prop_("SECRET") || ""))); }
 function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k); }
 function withLock_(fn) { const l = LockService.getScriptLock(); l.waitLock(20000); try { return fn(); } finally { l.releaseLock(); } }
 function normRoll_(r) { return String(r || "").trim().toUpperCase().replace(/[^A-Z0-9_\-\/]/g, "").slice(0, 30); }
+function cell_(v) { if (v === undefined || v === null) return ""; return typeof v === "string" && /^[=+\-@]/.test(v) ? "'" + v : v; }   // a leading ' keeps text as text in Sheets
 function clean_(v, max) { return String(v == null ? "" : v).replace(/^[=+\-@]+/, "").slice(0, max); }   // never let text become a formula
 function safeParse_(s) { try { return s ? JSON.parse(s) : null; } catch (e) { return null; } }
 function log_(roll, type, detail) { sheet_(SpreadsheetApp.getActiveSpreadsheet(), "Log").appendRow([new Date(), roll, clean_(type, 40), clean_(detail, 2000)]); }   // append only; never reads the (growing) log
