@@ -4,6 +4,7 @@ Usage (from the repo root):
     python3 tools/build.py
 
 The backend URL is read from data/config.json ("backend_url"), so it survives rebuilds.
+Tests set the environment variable SQLQ_BACKEND (empty = offline mode) to build a copy that never touches the real server.
 """
 import base64, json, os, sys
 
@@ -44,7 +45,8 @@ def main():
     app = open(P("src", "app.js"), encoding="utf-8").read()
     assert "</script" not in sqljs.lower() and "</script" not in app.lower()
     html = open(P("src", "template.html"), encoding="utf-8").read()
-    html = (html.replace("{{BACKEND_URL}}", cfg.get("backend_url") or cfg.get("leaderboard_url", ""))
+    backend = os.environ["SQLQ_BACKEND"] if "SQLQ_BACKEND" in os.environ else (cfg.get("backend_url") or cfg.get("leaderboard_url", ""))
+    html = (html.replace("{{BACKEND_URL}}", backend)
                 .replace("{{SQLJS}}", sqljs).replace("{{WASM}}", wasm)
                 .replace("{{DATA}}", djson).replace("{{APP}}", app))
     out = sys.argv[1] if len(sys.argv) > 1 else P("index.html")

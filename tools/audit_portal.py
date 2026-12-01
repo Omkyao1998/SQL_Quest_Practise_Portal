@@ -54,9 +54,9 @@ async def audit(b, url, routes, label, width, login=None):
     return out, sorted(exts), fails
 
 async def main():
-    subprocess.run([sys.executable, os.path.join(ROOT, "tools", "build.py"), os.path.join(ROOT, "_audit.html")], check=True, stdout=subprocess.DEVNULL)
-    p = os.path.join(ROOT, "_audit.html"); src = open(p, encoding="utf-8").read()
-    open(os.path.join(ROOT, "_audit_api.html"), "w", encoding="utf-8").write(src.replace('BACKEND_URL: ""', f'BACKEND_URL: "http://127.0.0.1:{PORT_API}/exec"'))
+    p = os.path.join(ROOT, "_audit.html"); b = [sys.executable, os.path.join(ROOT, "tools", "build.py")]
+    subprocess.run(b + [p], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, SQLQ_BACKEND=""))
+    subprocess.run(b + [os.path.join(ROOT, "_audit_api.html")], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, SQLQ_BACKEND=f"http://127.0.0.1:{PORT_API}/exec"))
     api = subprocess.Popen(["node", os.path.join(ROOT, "tools", "mock_backend.js"), str(PORT_API)], stdout=subprocess.DEVNULL); time.sleep(1.2)
     port = serve(); local, online = f"http://127.0.0.1:{port}/_audit.html", f"http://127.0.0.1:{port}/_audit_api.html"
     report = {}

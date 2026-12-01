@@ -3,7 +3,7 @@
 Run from the repo root after building:  python3 tools/test_portal.py
 Exits non-zero if anything fails, so it is safe to use before every push.
 """
-import asyncio, functools, http.server, os, shutil, sys, threading
+import asyncio, functools, http.server, os, shutil, subprocess, sys, threading
 from playwright.async_api import async_playwright
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -16,7 +16,8 @@ def serve():
     return srv.server_address[1]
 
 async def main():
-    port = serve(); url = f"http://127.0.0.1:{port}/index.html"
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools", "build.py"), os.path.join(ROOT, "_local_test.html")], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, SQLQ_BACKEND=""))
+    port = serve(); url = f"http://127.0.0.1:{port}/_local_test.html"   # offline-mode copy; index.html stays pointed at the real server
     fails = []
     def check(cond, msg):
         print(("PASS " if cond else "FAIL ") + msg)

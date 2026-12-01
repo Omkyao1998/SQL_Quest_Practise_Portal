@@ -14,8 +14,8 @@ def serve():
     s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h); threading.Thread(target=s.serve_forever, daemon=True).start(); return s.server_address[1]
 
 async def main():
-    subprocess.run([sys.executable, os.path.join(ROOT, "tools", "build.py"), os.path.join(ROOT, "_mock_test.html")], check=True, stdout=subprocess.DEVNULL)
-    p = os.path.join(ROOT, "_mock_test.html"); s = open(p, encoding="utf-8").read().replace('BACKEND_URL: ""', f'BACKEND_URL: "http://127.0.0.1:{PORT_API}/exec"'); open(p, "w", encoding="utf-8").write(s)
+    p = os.path.join(ROOT, "_mock_test.html")
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools", "build.py"), p], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, SQLQ_BACKEND=f"http://127.0.0.1:{PORT_API}/exec"))
     api = subprocess.Popen(["node", os.path.join(ROOT, "tools", "mock_backend.js"), str(PORT_API)], stdout=subprocess.PIPE); time.sleep(1.2)
     url = f"http://127.0.0.1:{serve()}/_mock_test.html"
     fails = []
