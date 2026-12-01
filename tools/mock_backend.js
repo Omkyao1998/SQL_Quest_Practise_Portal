@@ -6,17 +6,19 @@ const fs = require("fs"), path = require("path"), vm = require("vm"), http = req
 const ROOT = path.join(__dirname, "..");
 
 function makeContext(opts = {}) {
-  const sheets = {}, props = { GEMINI_API_KEY: opts.noAi ? "" : "test-key" }, cache = {};
+  const sheets = opts.sheets || {}, props = opts.props || { GEMINI_API_KEY: opts.noAi ? "" : "test-key" }, cache = {};
   let aiBusy = !!opts.aiBusy;
-  function Sheet(name) { this.name = name; this.rows = []; }
+  function Sheet(name) { this.name = name; this.rows = []; this.maxCols = 26; }
   Sheet.prototype = {
-    appendRow(a) { this.rows.push(a.map(sheetCell)); },
+    appendRow(a) { this.maxCols = Math.max(this.maxCols, a.length); this.rows.push(a.map(sheetCell)); },
     setFrozenRows() {},
     getDataRange() { const s = this; s.fullReads = (s.fullReads || 0) + 1; return { getValues: () => s.rows.map(r => r.slice()) }; },
     deleteRow(r) { this.rows.splice(r - 1, 1); },
     getLastColumn() { return this.rows.length ? Math.max(...this.rows.map(r => r.length)) : 0; },
     getLastRow() { return this.rows.length; },
-    getRange(r, c, nr, nc) { const s = this; return { getValues() { const out = []; for (let i = 0; i < (nr || 1); i++) { const row = s.rows[r - 1 + i] || []; const o = []; for (let j = 0; j < (nc || 1); j++) o.push(row[c - 1 + j] === undefined ? "" : row[c - 1 + j]); out.push(o); } return out; }, setValues(v) { for (let i = 0; i < v.length; i++) { const row = s.rows[r - 1 + i] || (s.rows[r - 1 + i] = []); for (let j = 0; j < v[i].length; j++) row[c - 1 + j] = sheetCell(v[i][j]); } } }; },
+    getMaxColumns() { return this.maxCols; },
+    insertColumnsAfter(after, n) { this.maxCols += n; },
+    getRange(r, c, nr, nc) { const s = this; if (c - 1 + (nc || 1) > s.maxCols) throw new Error("The coordinates of the range are outside the dimensions of the sheet."); return { getValues() { const out = []; for (let i = 0; i < (nr || 1); i++) { const row = s.rows[r - 1 + i] || []; const o = []; for (let j = 0; j < (nc || 1); j++) o.push(row[c - 1 + j] === undefined ? "" : row[c - 1 + j]); out.push(o); } return out; }, setValues(v) { for (let i = 0; i < v.length; i++) { const row = s.rows[r - 1 + i] || (s.rows[r - 1 + i] = []); for (let j = 0; j < v[i].length; j++) row[c - 1 + j] = sheetCell(v[i][j]); } } }; },
   };
   const ss = { getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = new Sheet(n)) };
   const blob = (bytes, type) => ({ bytes: Buffer.from(bytes), getBytes() { return this.bytes; }, getDataAsString() { return this.bytes.toString("utf8"); } });
@@ -66,7 +68,8 @@ function makeContext(opts = {}) {
   };
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "backend", "Code.gs"), "utf8"), ctx);
-  ctx.setup();
+  if (!opts.skipSetup) ctx.setup();
+  ctx.__props = props;
   ctx.__set = (k, v) => { if (k === "aiBusy") aiBusy = v; else props[k] = v; };
   ctx.__sheets = sheets;
   return ctx;

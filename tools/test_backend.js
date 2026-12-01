@@ -185,5 +185,13 @@ ok(call(P, { action: "changePin", token: p1.token, oldPin: "4321", newPin: "9876
 ok(call(P, { action: "resetPin", token: pf.token, roll: "P1" }).ok && call(P, { action: "adminStudents", token: pa2.token }).rows.find(r => r.roll === "P1").pin === "", "PIN reset clears the readable PIN too");
 const dv = call(P, { action: "student", token: pa2.token, roll: "P2" });
 ok(dv.ok && dv.profile.name === "Zero Lead" && "state" in dv && Array.isArray(dv.submissions), "admin can load a student's full data for view-as-student");
+// ---- an existing 24-column Students tab (made by v2.1) gets widened, not broken ----
+const W = makeContext();
+const wa = call(W, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
+call(W, { action: "rosterAdd", token: wa.token, rows: [{ roll: "W1", name: "Wide" }] });
+W.__sheets.Students.maxCols = 24; W.__sheets.Students.rows.forEach(r => r.length = Math.min(r.length, 24));
+const W2 = makeContext({ sheets: W.__sheets, props: W.__props, skipSetup: true }); // new script version, same spreadsheet, setup not re-run
+const wt = call(W2, { action: "studentLogin", roll: "W1", pin: "2222" });
+ok(wt.ok && call(W2, { action: "saveState", token: wt.token, state: { a: 1 }, summary: { xp: 5 } }).ok && W.__sheets.Students.maxCols >= 25 && W.__sheets.Students.rows[0][24] === "pin", "old 24-column tab is widened to fit the PIN column; logins and saves keep working");
 console.log(fails ? fails + " FAILED" : "ALL PASSED");
 process.exit(fails ? 1 : 0);

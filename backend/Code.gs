@@ -561,9 +561,15 @@ function clearDemo() {
 }
 
 // ---------------- helpers ----------------
+const WIDE_OK_ = {};
 function sheet_(ss, name) {
   let sh = ss.getSheetByName(name);
   if (!sh) { sh = ss.insertSheet(name); sh.appendRow(SHEETS[name]); sh.setFrozenRows(1); }
+  if (!WIDE_OK_[name]) {                  // a tab must be wide enough for every column (new versions add columns)
+    const need = SHEETS[name].length, have = sh.getMaxColumns();
+    if (have < need) { sh.insertColumnsAfter(have, need - have); sh.getRange(1, 1, 1, need).setValues([SHEETS[name]]); }
+    WIDE_OK_[name] = true;
+  }
   return sh;
 }
 
