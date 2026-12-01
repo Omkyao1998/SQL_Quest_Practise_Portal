@@ -105,10 +105,13 @@ details.card>summary{cursor:pointer}
 .srow{grid-template-columns:22px 1fr auto}.srow>span:nth-child(4){display:none}.srow .qxp{display:block;grid-column:2/-1;text-align:left;color:var(--muted);font-weight:600}}
 .notice{background:#fff8e6;border:1px solid #f2d48a;color:#6b4a00;border-radius:10px;padding:10px 12px;margin:10px 0;font-size:14px}
 .btn:disabled,input:disabled{opacity:.55;cursor:not-allowed}
+#viewbar:empty{display:none}#viewbar{position:sticky;top:0;z-index:20;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#1f2937;color:#fff;padding:8px 16px;font-size:14px}
+code.pin{font-size:14px;letter-spacing:2px;background:#f3f4f6;padding:2px 6px;border-radius:6px}
 </style>
 </head>
 <body>
 <header><div class="brand">SQL <span>Quest</span> <span class="muted small" style="font-weight:500">· Data-role placement prep</span></div><div id="hdr-stats"></div></header>
+<div id="viewbar"></div>
 <div class="layout">
 <nav id="nav"></nav>
 <main id="main"></main>

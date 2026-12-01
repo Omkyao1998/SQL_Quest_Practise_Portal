@@ -23,7 +23,8 @@ function toast(msg, kind) { const t = document.createElement("div"); t.className
 // ---------- state ----------
 function blank() { return { profile: null, solved: {}, attempts: {}, hints: {}, revealed: {}, drafts: {}, mcq: {}, mcqTried: {}, oa: [], days: [], badges: {}, expRead: {}, lessonRead: {}, scenario: {}, pendingSync: false }; }
 let S = blank();
-function save() { try { localStorage.setItem(storeKey(), JSON.stringify(S)); } catch (e) { } }
+function save() { if (VIEW) return; try { localStorage.setItem(storeKey(), JSON.stringify(S)); } catch (e) { } }   // view-as-student is read only
+let VIEW = null, ADMIN_S = null;   // admin "view as student": the student's data is shown, nothing is saved
 function markDay() { const t = today(); if (!S.days.includes(t)) { S.days.push(t); S.days.sort(); } }
 
 // ---------- gamification ----------
@@ -301,7 +302,25 @@ function applyScenario(rows) {
   MY_SUBS.forEach(r => { if (r.finalScore != null) S.scenario[r.qid] = Math.max(S.scenario[r.qid] || 0, r.finalScore); });
   save();
 }
+async function startView(roll) {
+  const j = await Api.call("student", { roll });
+  if (!j.ok) { toast(esc(j.error), "bad"); return; }
+  if (!VIEW) ADMIN_S = S;
+  S = migrate(Object.assign(blank(), j.state || {}));
+  S.profile = { name: j.profile.name, roll: j.profile.roll, batch: j.profile.batch };
+  MY_SUBS = j.submissions || [];
+  VIEW = { roll: j.profile.roll, name: j.profile.name, batch: j.profile.batch };
+  document.body.classList.add("viewing");
+  location.hash = "#/home"; route();
+}
+function endView(go) {
+  if (!VIEW) return;
+  const roll = VIEW.roll; VIEW = null; S = ADMIN_S || blank(); ADMIN_S = null; MY_SUBS = [];
+  document.body.classList.remove("viewing");
+  if (go !== false) { location.hash = "#/admin/students?find=" + encodeURIComponent(roll); }
+}
 function logout() {
+  if (VIEW) endView(false);
   clearTimeout(syncTimer);
   SESSION = null; try { localStorage.removeItem(SESSION_KEY); } catch (e) { }
   S = blank(); CUSTOM_MCQ = []; MY_SUBS = []; FAC = { rows: null };
@@ -422,7 +441,7 @@ function renderNav() {
   const adm = [["#/admin", "🛡️ Admin home"], ["#/admin/students", "🎓 Manage students"], ["#/admin/faculty", "👩‍🏫 Manage faculty"], ["#/admin/log", "🧾 Activity log"]];
   const content = [["#/list", "🧩 SQL Practice"], ["#/mcq", "📘 MCQ Quiz"], ["#/scenario", "✍️ Scenario Questions"], ["#/learn", "📚 Big Data & DE"], ["#/exp", "🗣 Interview Experiences"], ["#/guide", "📄 Cheat sheet"], ["#/welcome", "ℹ️ About SQL Quest"]];
   const link = ([h, t]) => `<a href="${h}">${t}</a>`;
-  $("#nav").innerHTML = (isFaculty() ? (isAdmin() ? `<div class="navhead">Admin</div>${adm.map(link).join("")}` : "") + `<div class="navhead">Faculty</div>${fac.map(link).join("")}<div class="navhead">Student content</div>${content.map(link).join("")}` : stu.map(link).join("")) +
+  $("#nav").innerHTML = (isFaculty() && !VIEW ? (isAdmin() ? `<div class="navhead">Admin</div>${adm.map(link).join("")}` : "") + `<div class="navhead">Faculty</div>${fac.map(link).join("")}<div class="navhead">Student content</div>${content.map(link).join("")}` : stu.map(link).join("")) +
     `<div id="engine" class="${Engine && ENGINE_OK === true ? "ok" : ""}">${ENGINE_MSG}</div>`;
 }
 let ENGINE_OK = null, ENGINE_MSG = "Loading SQL engine…";
@@ -471,7 +490,7 @@ let MY_SUBS = [];
 function scenarioXP() { return Object.values(S.scenario || {}).reduce((a, b) => a + Math.round(2 * b), 0); }
 function viewScenarioList() {
   const areas = Array.from(new Set(SUBJ.map(s => s.area)));
-  const online = isStudentOnline();
+  const online = isStudentOnline() || !!VIEW;
   main().innerHTML = `<h1>✍️ Scenario Questions</h1>
   <div class="card"><p>Interview-style questions you answer in your own words, the way you would speak in a real round. ${online ? "Each answer is <b>marked out of 10 against a rubric</b> by AI within a minute (your faculty can review and change the mark). You get <b>3 attempts</b> per question, and your best score counts: up to 20 XP each." : "This copy runs without a server, so you'll compare your answer with the rubric and model answer yourself (self-check, no XP)."}</p>
   <p class="small muted">Tip: structure beats length. State your approach, give one concrete example, and mention trade-offs.</p></div>
@@ -492,7 +511,7 @@ function feedbackHTML(r) {
 }
 function viewScenario(id) {
   const s = SBY[id]; if (!s) return viewScenarioList();
-  const online = isStudentOnline();
+  const online = isStudentOnline() || !!VIEW;
   const subs = MY_SUBS.filter(r => r.qid === id).sort((a, b) => a.attempt - b.attempt);
   const left = 3 - subs.length, latest = subs[subs.length - 1];
   const showModel = !online ? !!S.drafts["sc_done_" + id] : subs.length > 0;
@@ -511,6 +530,7 @@ function viewScenario(id) {
   if ($("#sc-refresh")) $("#sc-refresh").onclick = async () => { const j = await Api.call("myScenario"); if (j.ok) { applyScenario(j.rows); renderHeader(); viewScenario(id); } };
   $("#sc-go").onclick = async () => {
     const ans = ta.value.trim();
+    if (VIEW) { $("#sc-msg").innerHTML = `<div class="fb">Read-only student view: answers aren't submitted.</div>`; return; }
     if (ans.length < 40) { $("#sc-msg").innerHTML = `<div class="fb bad">Write a fuller answer: a few clear sentences at least.</div>`; return; }
     if (!online) { S.drafts["sc_done_" + id] = 1; save(); viewScenario(id); return; }
     $("#sc-go").disabled = true; $("#sc-msg").innerHTML = `<div class="fb">Marking your answer… (usually 5–20 seconds)</div>`;
@@ -570,7 +590,7 @@ async function dashExtras() {
     <a class="card jdc" href="#/scenario"><div class="row between"><b>Scenario answers</b><span>${sDone}/${SUBJ.length}</span></div><div class="minibar"><div style="width:${Math.round(100 * sDone / Math.max(1, SUBJ.length))}%"></div></div><div class="small muted">Average best score: ${sAvg}/10</div></a>
     <a class="card jdc" href="#/learn"><div class="row between"><b>Lessons read</b><span>${Object.keys(S.lessonRead || {}).length}/${LEARN.lessons.length}</span></div><div class="minibar"><div style="width:${Math.round(100 * Object.keys(S.lessonRead || {}).length / Math.max(1, LEARN.lessons.length))}%"></div></div></a>
   </div><div id="dash-board"></div>`;
-  if (!isStudentOnline()) return;
+  if (!isStudentOnline() && !VIEW) return;
   const j = await Api.call("board", {});
   if (!j.ok || !$("#dash-board")) return;
   const me = S.profile || {}, idx = j.rows.findIndex(r => r.name === me.name && String(me.roll || "").endsWith(r.rollTail));
@@ -641,7 +661,7 @@ async function viewFacStudent(roll) {
   const solvedIds = Object.keys(solved).map(Number);
   const mcqC = b => allMcq().filter(m => m.bank === b && st.mcq[m.id]).length;
   $("#fs").innerHTML = `<div class="row between wrap"><h1>${esc(j.profile.name)} <span class="muted small">${esc(j.profile.roll)} · ${esc(j.profile.batch)}</span></h1>
-    <div class="row gap"><button class="btn small" id="fs-pin">Reset PIN</button>${isAdmin() ? `<button class="btn small warn" id="fs-dis">${j.profile.status === "disabled" ? "Enable account" : "Disable account"}</button>` : ""}</div></div>
+    <div class="row gap">${isAdmin() ? `<button class="btn small primary" id="fs-view">👁 View as student</button>` : ""}<button class="btn small" id="fs-pin">Reset PIN</button>${isAdmin() ? `<button class="btn small warn" id="fs-dis">${j.profile.status === "disabled" ? "Enable account" : "Disable account"}</button>` : ""}</div></div>
   <div class="stats4"><div class="card"><b>${solvedIds.length}</b><span>SQL solved</span></div><div class="card"><b>${Object.keys(st.mcq).filter(k => st.mcq[k]).length}</b><span>MCQs correct</span></div>
     <div class="card"><b>${j.submissions.length}</b><span>scenario answers</span></div><div class="card"><b>${Object.keys(st.revealed || {}).length}</b><span>solutions seen</span></div><div class="card"><b>${(st.oa || []).length}</b><span>OA attempts</span></div></div>
   <h2>SQL progress by world</h2><div class="grid jd">${WORLDS.map(w => { const qs = QS.filter(q => q.world === w.name), d = qs.filter(q => solved[q.id]).length; return `<div class="card"><b>${esc(w.name)}</b><div class="minibar"><div style="width:${Math.round(100 * d / qs.length)}%"></div></div><span class="small">${d}/${qs.length}</span></div>`; }).join("")}</div>
@@ -652,6 +672,7 @@ async function viewFacStudent(roll) {
     <td>${s && s.query ? `<details><summary class="small">view</summary><pre class="mono small">${esc(s.query)}</pre></details>` : ""}</td></tr>`; }).join("") || `<tr><td colspan="8" class="muted">No attempts yet.</td></tr>`}</tbody></table></div>
   <h2>Scenario answers</h2>${j.submissions.length ? j.submissions.map(r => `<div class="card"><div class="row between wrap"><b>${esc((SBY[r.qid] || {}).title || r.qid)}</b><span>Attempt ${r.attempt} · ${r.finalScore != null ? `<b>${r.finalScore}/10</b>` : r.status}</span></div><p class="small pre">${esc(r.answer)}</p><a class="small" href="#/f/review?id=${r.id}">Review / change mark →</a></div>`).join("") : `<p class="muted">None yet.</p>`}`;
   $("#fs-pin").onclick = async function () { if (this.dataset.c !== "1") { this.dataset.c = "1"; this.textContent = "Click again to confirm"; return; } const r = await Api.call("resetPin", { roll }); toast(r.ok ? "PIN reset. The student sets a new PIN at next login." : esc(r.error), r.ok ? "good" : "bad"); this.textContent = "Reset PIN"; this.dataset.c = ""; };
+  if ($("#fs-view")) $("#fs-view").onclick = () => startView(roll);
   if ($("#fs-dis")) $("#fs-dis").onclick = async () => { const r = await Api.call("setStatus", { roll, status: j.profile.status === "disabled" ? "active" : "disabled" }); if (r.ok) { FAC.rows = null; viewFacStudent(roll); } else toast(esc(r.error), "bad"); };
 }
 async function viewFacQuestions() {
@@ -787,7 +808,7 @@ async function viewAdminStudents(params) {
     <p class="small muted">Paste one student per line: <code>roll, name, batch</code> (you can copy 3 columns straight from Excel or Google Sheets). Existing roll numbers get their name and batch updated; PIN and progress are kept.</p>
     <textarea id="as-in" rows="6" placeholder="NST2027001, Riya Desai, 2027-A&#10;NST2027002, Arjun Mehta, 2027-A"></textarea><button class="btn primary mt" id="as-add">Add to roster</button><div id="as-msg"></div></details>
   <div class="card"><div class="filters"><select id="as-batch"><option value="">All batches</option></select><select id="as-st"><option value="">All statuses</option><option value="active">Active</option><option value="disabled">Disabled</option><option value="nopin">Never logged in</option></select>
-    <input type="search" id="as-s" placeholder="Search name or roll"><button class="btn" id="as-csv">⬇ Export CSV</button></div>
+    <input type="search" id="as-s" placeholder="Search name or roll" value="${esc(params.get("find") || "")}"><label class="small row gap"><input type="checkbox" id="as-showpin"> Show PINs</label><button class="btn" id="as-csv">⬇ Export CSV</button></div>
     <div class="bulkbar row gap wrap" id="as-bulk"></div><div id="as-list">Loading…</div></div>`;
   ADM.sel = {};
   const load = async () => { const j = await Api.call("adminStudents"); if (!j.ok) { $("#as-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return false; } ADM.rows = j.rows; FAC.rows = null; return true; };
@@ -812,14 +833,23 @@ async function viewAdminStudents(params) {
     const batches = Array.from(new Set(ADM.rows.map(r => r.batch))).filter(Boolean).sort(), cur = $("#as-batch").value;
     $("#as-batch").innerHTML = `<option value="">All batches</option>` + batches.map(b => `<option ${b === cur ? "selected" : ""}>${esc(b)}</option>`).join("");
     const list = filtered(), allOn = list.length && list.every(r => ADM.sel[r.roll]);
-    $("#as-list").innerHTML = `<p class="small muted">${ADM.rows.length} students · showing ${list.length}</p><div class="tablewrap"><table><thead><tr><th><input type="checkbox" id="as-all" ${allOn ? "checked" : ""} title="Select all shown"></th><th>Roll</th><th>Name</th><th>Batch</th><th>Status</th><th>PIN set</th><th>XP</th><th>Last active</th><th></th></tr></thead><tbody>
+    $("#as-list").innerHTML = `<p class="small muted">${ADM.rows.length} students · showing ${list.length}</p><div class="tablewrap"><table><thead><tr><th><input type="checkbox" id="as-all" ${allOn ? "checked" : ""} title="Select all shown"></th><th>Roll</th><th>Name</th><th>Batch</th><th>Status</th><th>PIN</th><th>XP</th><th>Last active</th><th></th></tr></thead><tbody>
     ${list.map(r => `<tr><td><input type="checkbox" data-sel="${esc(r.roll)}" ${ADM.sel[r.roll] ? "checked" : ""}></td><td>${esc(r.roll)}</td><td><b>${esc(r.name)}</b></td><td>${esc(r.batch)}</td>
-      <td>${r.status === "disabled" ? `<span class="chip">disabled</span>` : "active"}</td><td>${r.activated ? "✔" : "-"}</td><td>${r.xp}</td><td>${ago(r.lastActive)}</td>
-      <td class="nowrap"><button class="btn small" data-edit="${esc(r.roll)}">Edit</button> <button class="btn small" data-tog="${esc(r.roll)}">${r.status === "disabled" ? "Enable" : "Disable"}</button> <button class="btn small" data-pin="${esc(r.roll)}">Reset PIN</button> <button class="btn small warn" data-del="${esc(r.roll)}">Delete</button></td></tr>`).join("")}</tbody></table></div>`;
+      <td>${r.status === "disabled" ? `<span class="chip">disabled</span>` : "active"}</td><td class="nowrap">${!r.activated ? `<span class="muted small">not set</span>` : r.pin ? `<code class="pin">${$("#as-showpin").checked ? esc(r.pin) : "••••"}</code>` : `<span class="muted small" title="Set before PINs were saved. Use Set PIN to choose a new one.">hidden</span>`}</td><td>${r.xp}</td><td>${ago(r.lastActive)}</td>
+      <td class="nowrap"><button class="btn small primary" data-view="${esc(r.roll)}">👁 View</button> <button class="btn small" data-setpin="${esc(r.roll)}">Set PIN</button> <button class="btn small" data-edit="${esc(r.roll)}">Edit</button> <button class="btn small" data-tog="${esc(r.roll)}">${r.status === "disabled" ? "Enable" : "Disable"}</button> <button class="btn small" data-pin="${esc(r.roll)}">Reset PIN</button> <button class="btn small warn" data-del="${esc(r.roll)}">Delete</button></td></tr>`).join("")}</tbody></table></div>`;
     $("#as-all").onchange = e => { list.forEach(r => { if (e.target.checked) ADM.sel[r.roll] = 1; else delete ADM.sel[r.roll]; }); draw(); };
     $("#as-list").querySelectorAll("[data-sel]").forEach(c => c.onchange = () => { if (c.checked) ADM.sel[c.dataset.sel] = 1; else delete ADM.sel[c.dataset.sel]; bulk(); });
     $("#as-list").querySelectorAll("[data-tog]").forEach(b => b.onclick = () => { const r = ADM.rows.find(x => x.roll === b.dataset.tog); runBulk(r.status === "disabled" ? "enable" : "disable", [r.roll]); });
     $("#as-list").querySelectorAll("[data-pin]").forEach(b => b.onclick = () => runBulk("resetPin", [b.dataset.pin]));
+    $("#as-list").querySelectorAll("[data-view]").forEach(b => b.onclick = () => startView(b.dataset.view));
+    $("#as-list").querySelectorAll("[data-setpin]").forEach(b => b.onclick = () => {
+      const r = ADM.rows.find(x => x.roll === b.dataset.setpin), gen = String(1000 + Math.floor(Math.random() * 9000));
+      openModal(`<h2>Set PIN: ${esc(r.name)}</h2><p class="muted">Roll ${esc(r.roll)}. The student logs in with this PIN from now on (their old PIN stops working). Progress is kept.</p>
+        <label>New PIN (4 to 6 digits)<input id="sp-pin" value="${gen}" inputmode="numeric" maxlength="6"></label><div class="err" id="sp-err"></div>
+        <div class="row gap"><button class="btn primary" id="sp-go">Save PIN</button><button class="btn" id="sp-x">Cancel</button></div>`);
+      $("#sp-x").onclick = closeModal;
+      $("#sp-go").onclick = async () => { const pin = $("#sp-pin").value.trim(); const j = await Api.call("adminSetPin", { roll: r.roll, pin }); if (!j.ok) { $("#sp-err").textContent = j.error; return; } closeModal(); toast("PIN for " + esc(r.roll) + " is now <b>" + esc(pin) + "</b>", "good"); if (await load()) draw(); };
+    });
     $("#as-list").querySelectorAll("[data-del]").forEach(b => b.onclick = () => runBulk("delete", [b.dataset.del]));
     $("#as-list").querySelectorAll("[data-edit]").forEach(b => b.onclick = () => {
       const r = ADM.rows.find(x => x.roll === b.dataset.edit);
@@ -836,8 +866,8 @@ async function viewAdminStudents(params) {
     $("#as-msg").innerHTML = j.ok ? `<div class="fb good">Added ${j.added}, updated ${j.updated}. Students can now log in with their roll number and choose a PIN.</div>` : `<div class="fb bad">${esc(j.error)}</div>`;
     if (j.ok) { $("#as-in").value = ""; if (await load()) draw(); }
   };
-  ["as-batch", "as-st"].forEach(id => $("#" + id).onchange = draw); $("#as-s").oninput = draw;
-  $("#as-csv").onclick = () => downloadCSV("sql-quest-roster.csv", [["roll", "name", "batch", "status", "pin_set", "xp", "solved", "last_active", "created"]].concat(filtered().map(r => [r.roll, r.name, r.batch, r.status, r.activated ? "yes" : "no", r.xp, r.solved, r.lastActive, r.created])));
+  ["as-batch", "as-st", "as-showpin"].forEach(id => $("#" + id).onchange = draw); $("#as-s").oninput = draw;
+  $("#as-csv").onclick = () => downloadCSV("sql-quest-roster.csv", [["roll", "name", "batch", "status", "pin", "xp", "solved", "last_active", "created"]].concat(filtered().map(r => [r.roll, r.name, r.batch, r.status, r.activated ? (r.pin || "(set before PINs were saved)") : "(not set)", r.xp, r.solved, r.lastActive, r.created])));
   if (await load()) draw();
 }
 function confirm2(msg) { return window.confirm(msg); }
@@ -905,7 +935,9 @@ async function viewAdminLog(params) {
 function renderHeader() {
   renderNav();
   if (needLogin()) { $("#hdr-stats").innerHTML = ""; return; }
-  if (isFaculty()) {
+  $("#viewbar").innerHTML = VIEW ? `<span>👁 Viewing as <b>${esc(VIEW.name)}</b> (${esc(VIEW.roll)}${VIEW.batch ? " · " + esc(VIEW.batch) : ""}). This is exactly what they see. Read only: nothing you click here is saved.</span><button class="btn small" id="vb-exit">Exit student view</button>` : "";
+  if (VIEW) $("#vb-exit").onclick = () => endView();
+  if (isFaculty() && !VIEW) {
     $("#hdr-stats").innerHTML = `<div class="lvl">${isAdmin() ? "🛡️ Admin" : "👩‍🏫 Faculty"}</div><button class="linkbtn" id="btn-profile">${esc(SESSION.profile.name || SESSION.profile.username)}</button><button class="btn small" id="btn-logout">Log out</button>`;
     $("#btn-profile").onclick = () => location.hash = "#/f/team"; $("#btn-logout").onclick = () => logout();
     markNav(); return;
@@ -916,7 +948,7 @@ function renderHeader() {
     <div class="xpbar" title="${lv.next ? (lv.next - xp) + " XP to " + lv.nextName : "Max level"}"><div style="width:${lv.pct}%"></div><span>${xp} XP</span></div>
     <div class="streak" title="Daily streak">🔥 ${st}</div>
     <button class="linkbtn" id="btn-profile">${esc((S.profile && S.profile.name) || "Set up profile")}</button>`;
-  $("#btn-profile").onclick = () => isStudentOnline() ? accountModal() : profileModal();
+  $("#btn-profile").onclick = () => VIEW ? toast("You're viewing a student's account (read only).") : isStudentOnline() ? accountModal() : profileModal();
   markNav();
 }
 function markNav() {
@@ -1314,10 +1346,11 @@ function route() {
   }
   if (!Api.enabled() && !(S.profile && S.profile.name)) { renderHeader(); return viewWelcome(); }
   document.body.classList.remove("loggedout");
+  if (VIEW && (parts[0] === "f" || parts[0] === "admin" || !isAdmin())) endView(false);
   if (parts[0] === "f" && !isFaculty()) { location.hash = "#/home"; return; }
   if (parts[0] === "admin" && !isAdmin()) { location.hash = isFaculty() ? "#/f/overview" : "#/home"; return; }
   if (isFaculty() && SESSION.mustChange && !$("#modal").classList.contains("open")) setTimeout(() => forcePasswordModal(), 50);
-  if (isFaculty() && (!parts[0] || parts[0] === "home")) { location.hash = isAdmin() ? "#/admin" : "#/f/overview"; return; }
+  if (isFaculty() && !VIEW && (!parts[0] || parts[0] === "home")) { location.hash = isAdmin() ? "#/admin" : "#/f/overview"; return; }
   if (parts[0] === "admin") {
     if (parts[1] === "students") viewAdminStudents(params);
     else if (parts[1] === "faculty") viewAdminFaculty(params);

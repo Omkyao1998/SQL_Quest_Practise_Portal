@@ -14,11 +14,11 @@ const SETUP_ADMIN = { username: "omkar", name: "Omkar Gokhale", password: "Chang
 const PORTAL_URL = "https://omkyao1998.github.io/SQL_Quest_Practise_Portal/";            // scenario questions + rubrics are read from here
 const MAX_ATTEMPTS = 3;                       // scenario submissions per question per student
 const TOKEN_DAYS = 14;
-const VERSION = "2.1";
+const VERSION = "2.2";
 
 const SHEETS = {
   Students: ["roll", "name", "batch", "pin_hash", "status", "created", "last_active", "xp", "level", "solved", "easy", "medium", "hard",
-    "mcq", "scenario_avg", "scenario_done", "streak", "badges", "oa_best", "hints", "revealed", "exp_read", "state", "qsum"],
+    "mcq", "scenario_avg", "scenario_done", "streak", "badges", "oa_best", "hints", "revealed", "exp_read", "state", "qsum", "pin"],
   Faculty: ["username", "name", "pass_hash", "role", "created", "last_login", "status", "must_change"],
   Submissions: ["id", "ts", "roll", "name", "batch", "qid", "area", "attempt", "answer", "status", "ai_score", "ai_feedback",
     "final_score", "faculty_score", "faculty_comment", "graded_by", "graded_at"],
@@ -57,7 +57,7 @@ const ACTIONS = {
       let first = false;
       if (!r.pin_hash) {
         if (!/^\d{4,6}$/.test(pin)) throw new Error("First login: choose a 4 to 6 digit PIN");
-        t.update(r, { pin_hash: hash_("pin:" + roll + ":" + pin), last_active: new Date() }); first = true; bumpBoard_();
+        t.update(r, { pin_hash: hash_("pin:" + roll + ":" + pin), pin: pinCell_(pin), last_active: new Date() }); first = true; bumpBoard_();
       } else if (r.pin_hash !== hash_("pin:" + roll + ":" + pin)) {
         throw new Error("Wrong PIN. Forgot it? Ask your faculty to reset it.");
       } else t.update(r, { last_active: new Date() });
@@ -96,7 +96,7 @@ const ACTIONS = {
     if (!/^\d{4,6}$/.test(String(d.newPin || ""))) throw new Error("PIN must be 4 to 6 digits");
     const t = table_("Students"), r = t.find("roll", s.u);
     if (r.pin_hash !== hash_("pin:" + s.u + ":" + String(d.oldPin || ""))) throw new Error("Current PIN is wrong");
-    t.update(r, { pin_hash: hash_("pin:" + s.u + ":" + d.newPin) });
+    t.update(r, { pin_hash: hash_("pin:" + s.u + ":" + d.newPin), pin: pinCell_(d.newPin) });
     return { ok: true };
   },
 
@@ -245,7 +245,7 @@ const ACTIONS = {
   resetPin(d) {
     const a = auth_(d.token, "faculty");
     const t = table_("Students"), r = t.find("roll", normRoll_(d.roll)); if (!r) throw new Error("Student not found");
-    t.update(r, { pin_hash: "" }); bumpBoard_(); log_(r.roll, "pin_reset", "by " + a.u);
+    t.update(r, { pin_hash: "", pin: "" }); bumpBoard_(); log_(r.roll, "pin_reset", "by " + a.u);
     return { ok: true };
   },
   setStatus(d) {
@@ -271,7 +271,7 @@ const ACTIONS = {
   },
   adminStudents(d) {
     auth_(d.token, "admin");
-    return { ok: true, rows: table_("Students").all().map(r => ({ roll: r.roll, name: r.name, batch: r.batch, status: r.status || "active", activated: !!r.pin_hash,
+    return { ok: true, rows: table_("Students").all().map(r => ({ roll: r.roll, name: r.name, batch: r.batch, status: r.status || "active", activated: !!r.pin_hash, pin: r.pin_hash ? String(r.pin || "") : "",
       created: r.created ? new Date(r.created).toISOString() : "", lastActive: r.last_active ? new Date(r.last_active).toISOString() : "", xp: +r.xp || 0, solved: +r.solved || 0 })) };
   },
   studentUpdate(d) {
@@ -281,6 +281,17 @@ const ACTIONS = {
       const name = clean_(String(d.name || "").trim(), 60); if (name.length < 2) throw new Error("Name is too short");
       t.update(r, { name, batch: clean_(String(d.batch || "").trim(), 30) });
       bumpBoard_(); log_(a.u, "admin", "edited student " + r.roll);
+      return { ok: true };
+    });
+  },
+  adminSetPin(d) {
+    const a = auth_(d.token, "admin");
+    const pin = String(d.pin || "").trim();
+    if (!/^\d{4,6}$/.test(pin)) throw new Error("PIN must be 4 to 6 digits");
+    return withLock_(() => {
+      const t = table_("Students"), r = t.find("roll", normRoll_(d.roll)); if (!r) throw new Error("Student not found");
+      t.update(r, { pin_hash: hash_("pin:" + r.roll + ":" + pin), pin: pinCell_(pin) });
+      bumpBoard_(); log_(a.u, "admin", "set PIN for " + r.roll);
       return { ok: true };
     });
   },
@@ -300,7 +311,7 @@ const ACTIONS = {
       }
       const batch = clean_(String(d.batch || "").trim(), 30);
       if (op === "batch" && !batch) throw new Error("Type the new batch name");
-      hit.forEach(r => t.update(r, op === "enable" ? { status: "active" } : op === "disable" ? { status: "disabled" } : op === "resetPin" ? { pin_hash: "" } : { batch }));
+      hit.forEach(r => t.update(r, op === "enable" ? { status: "active" } : op === "disable" ? { status: "disabled" } : op === "resetPin" ? { pin_hash: "", pin: "" } : { batch }));
       bumpBoard_(); log_(a.u, "admin", op + " for " + hit.length + " students" + (op === "batch" ? " → " + batch : ""));
       return { ok: true, count: hit.length };
     });
@@ -527,7 +538,7 @@ function seedDemo() {
       const ids = Object.keys(st.solved).map(Number), by = d => ids.filter(id => (qs[id - 1] || {}).diff === d).length;
       [["first", 1], ["s10", 10], ["s25", 25], ["s50", 50]].forEach(b => { if (ids.length >= b[1]) st.badges[b[0]] = day(0); });
       table_("Students").update(table_("Students").find("roll", r.roll), {
-        pin_hash: hash_("pin:" + r.roll + ":" + DEMO_PIN), last_active: new Date(Date.now() - (i % 4) * 864e5), state: writeState_(JSON.stringify(st)),
+        pin_hash: hash_("pin:" + r.roll + ":" + DEMO_PIN), pin: pinCell_(DEMO_PIN), last_active: new Date(Date.now() - (i % 4) * 864e5), state: writeState_(JSON.stringify(st)),
         qsum: JSON.stringify({ s: ids, a: st.attempts, h: st.hints, r: Object.keys(st.revealed).map(Number) }),
         xp: xp, level: lv, solved: ids.length, easy: by("E"), medium: by("M"), hard: by("H"), mcq: mc, streak: active, badges: Object.keys(st.badges).length,
         oa_best: st.oa.length ? st.oa[0].pct : 0, hints: Object.keys(st.hints).reduce((a, k) => a + st.hints[k], 0), revealed: Object.keys(st.revealed).length, exp_read: Object.keys(st.expRead).length });
@@ -622,6 +633,7 @@ function hash_(s) { return "h:" + Utilities.base64Encode(Utilities.computeDigest
 function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k); }
 function withLock_(fn) { const l = LockService.getScriptLock(); l.waitLock(20000); try { return fn(); } finally { l.releaseLock(); } }
 function normRoll_(r) { return String(r || "").trim().toUpperCase().replace(/[^A-Z0-9_\-\/]/g, "").slice(0, 30); }
+function pinCell_(pin) { return "'" + String(pin); }   // stored readable for admins; the ' keeps leading zeros (0123 stays 0123)
 function cell_(v) { if (v === undefined || v === null) return ""; return typeof v === "string" && /^[=+\-@]/.test(v) ? "'" + v : v; }   // a leading ' keeps text as text in Sheets
 function clean_(v, max) { return String(v == null ? "" : v).replace(/^[=+\-@]+/, "").slice(0, max); }   // never let text become a formula
 function safeParse_(s) { try { return s ? JSON.parse(s) : null; } catch (e) { return null; } }

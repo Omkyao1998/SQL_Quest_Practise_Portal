@@ -109,7 +109,7 @@ ok(!call(A, { action: "changePassword", token: pa.token, oldPassword: "Test-Boot
 ok(call(A, { action: "changePassword", token: pa.token, oldPassword: "Test-Boot-Pass-1", newPassword: "Brand-New-Pass-2" }).ok
   && call(A, { action: "facultyLogin", username: "portal.admin", password: "Brand-New-Pass-2" }).mustChange === false, "password change clears the must-change flag");
 const sm = call(A, { action: "adminSummary", token: pa.token });
-ok(sm.ok && sm.faculty.admins === 2 && sm.version === "2.1", "admin summary works");
+ok(sm.ok && sm.faculty.admins === 2 && sm.version === "2.2", "admin summary works");
 ok(call(A, { action: "rosterAdd", token: pa.token, rows: [{ roll: "R1", name: "Asha", batch: "A" }, { roll: "R2", name: "Ben", batch: "A" }, { roll: "R3", name: "Chirag", batch: "B" }] }).added === 3, "admin adds students");
 ok(call(A, { action: "facultyAdd", token: pa.token, username: "fac.one", name: "Faculty One", password: "FacOne@123" }).ok, "admin adds faculty");
 const f1 = call(A, { action: "facultyLogin", username: "fac.one", password: "FacOne@123" });
@@ -167,5 +167,23 @@ let facOk = 0; for (let i = 0; i < 40; i++) if (call(H, { action: "facultyLogin"
 const broken = Object.values(H.__sheets).reduce((n, sh) => n + sh.rows.flat().filter(v => v === "#ERROR!").length, 0);
 ok(loginsOk === 400 && facOk === 40 && broken === 0, "400 students and 40 faculty can all log in again; no #ERROR! cells (" + loginsOk + "/" + facOk + "/" + broken + ")");
 ok(call(H, { action: "studentUpdate", token: ha.token, roll: "H1", name: "Asha", batch: "-B" }).ok && H.__sheets.Students.rows.find(r => r[0] === "H1")[2] !== "#ERROR!", "text starting with - or + never becomes a broken formula");
+// ---- readable student PINs (admin only) ----
+const P = makeContext();
+const pa2 = call(P, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
+call(P, { action: "rosterAdd", token: pa2.token, rows: [{ roll: "P1", name: "Pinky" }, { roll: "P2", name: "Zero Lead" }, { roll: "P3", name: "No Pin Yet" }] });
+call(P, { action: "studentLogin", roll: "P1", pin: "4321" }); call(P, { action: "studentLogin", roll: "P2", pin: "0072" });
+const pr = call(P, { action: "adminStudents", token: pa2.token }).rows, pin = roll => pr.find(r => r.roll === roll).pin;
+ok(pin("P1") === "4321" && pin("P2") === "0072" && pin("P3") === "", "admin sees each student's PIN, leading zeros kept, blank if not set");
+call(P, { action: "facultyAdd", token: pa2.token, username: "plain.fac", name: "Plain", password: "Plain@1234" });
+const pf = call(P, { action: "facultyLogin", username: "plain.fac", password: "Plain@1234" });
+ok(!JSON.stringify(call(P, { action: "overview", token: pf.token })).includes("4321") && !JSON.stringify(call(P, { action: "student", token: pf.token, roll: "P1" })).includes("4321") && !call(P, { action: "adminStudents", token: pf.token }).ok, "normal faculty never receive PINs");
+const p1 = call(P, { action: "studentLogin", roll: "P1", pin: "4321" });
+ok(!JSON.stringify(call(P, { action: "board", token: p1.token })).includes("4321") && !JSON.stringify(p1).includes('"4321"'), "students never receive PINs (leaderboard, login)");
+ok(call(P, { action: "adminSetPin", token: pa2.token, roll: "P3", pin: "5555" }).ok && call(P, { action: "studentLogin", roll: "P3", pin: "5555" }).ok && call(P, { action: "adminStudents", token: pa2.token }).rows.find(r => r.roll === "P3").pin === "5555", "admin sets a PIN; student logs in with it; admin sees it");
+ok(!call(P, { action: "adminSetPin", token: pf.token, roll: "P3", pin: "1111" }).ok && !call(P, { action: "adminSetPin", token: pa2.token, roll: "P3", pin: "12" }).ok, "only admins can set PINs; PIN must be 4-6 digits");
+ok(call(P, { action: "changePin", token: p1.token, oldPin: "4321", newPin: "9876" }).ok && call(P, { action: "adminStudents", token: pa2.token }).rows.find(r => r.roll === "P1").pin === "9876", "student changing PIN updates what admin sees");
+ok(call(P, { action: "resetPin", token: pf.token, roll: "P1" }).ok && call(P, { action: "adminStudents", token: pa2.token }).rows.find(r => r.roll === "P1").pin === "", "PIN reset clears the readable PIN too");
+const dv = call(P, { action: "student", token: pa2.token, roll: "P2" });
+ok(dv.ok && dv.profile.name === "Zero Lead" && "state" in dv && Array.isArray(dv.submissions), "admin can load a student's full data for view-as-student");
 console.log(fails ? fails + " FAILED" : "ALL PASSED");
 process.exit(fails ? 1 : 0);
