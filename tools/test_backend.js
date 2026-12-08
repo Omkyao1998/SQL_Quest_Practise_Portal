@@ -133,5 +133,24 @@ W.__sheets.Signups.maxCols = 4; W.__sheets.Signups.rows.forEach(r => r.length = 
 const W2 = makeContext({ sheets: W.__sheets, props: W.__props, skipSetup: true });
 ok(glogin(W2, "new.person@newtonschool.co").pending && W.__sheets.Signups.maxCols >= 8, "a too-narrow tab is widened automatically");
 
+// ---- speed: one trip at sign-in, light reads, no lost data ----
+const Q = makeContext();
+const qa = glogin(Q, ADMIN);
+call(Q, { action: "mcqSave", token: qa.token, mcq: { bank: "dbms", topic: "Keys", q: "Primary key allows NULL?", opts: ["No", "Yes", "Sometimes", "Only once"], ans: 0 } });
+call(Q, { action: "rosterAdd", token: qa.token, rows: Array.from({ length: 50 }, (_, i) => ({ email: "q" + i + "@newtonschool.co", name: "Q " + i, batch: "A" })) });
+ok(qa.extras && qa.extras.mcq.length === 0 && glogin(Q, ADMIN).extras.mcq.length === 1, "staff sign-in brings custom MCQs in the same trip");
+const r0q = Q.__sheets.Students.fullReads || 0;
+const q1 = glogin(Q, "q10@newtonschool.co");
+ok(q1.ok && q1.extras.mcq.length === 1 && Array.isArray(q1.extras.subs) && (Q.__sheets.Students.fullReads || 0) === r0q, "student sign-in: one trip with MCQs and answers, without reading the whole class");
+call(Q, { action: "saveState", token: q1.token, state: { solved: { 1: { xp: 10 } }, mark: "keep-me" }, summary: { xp: 10 } });
+call(Q, { action: "studentUpdate", token: qa.token, roll: "q10@newtonschool.co", name: "Q Ten", batch: "B", rollNo: "R10" });
+call(Q, { action: "studentsBulk", token: qa.token, rolls: ["q10@newtonschool.co"], op: "batch", batch: "C" });
+const meq = call(Q, { action: "me", token: q1.token });
+ok(meq.state && meq.state.mark === "keep-me" && meq.profile.batch === "C" && meq.extras.mcq.length === 1, "admin edits never wipe a student's saved progress; refresh is one trip too");
+ok(call(Q, { action: "studentsBulk", token: qa.token, rolls: ["q2@newtonschool.co", "q3@newtonschool.co"], op: "delete" }).count === 2
+  && call(Q, { action: "saveState", token: q1.token, state: { mark: "after-delete" }, summary: { xp: 20 } }).ok
+  && call(Q, { action: "me", token: q1.token }).state.mark === "after-delete" && Q.__sheets.Students.rows.find(r => r[0] === "q11@newtonschool.co")[23] !== "after-delete", "rows moving after a delete: saves still land on the right student");
+ok(call(Q, { action: "student", token: qa.token, roll: "q10@newtonschool.co" }).state.mark === "after-delete", "student detail (and view-as-student) still sees full progress");
+
 console.log(fails ? fails + " FAILED" : "ALL PASSED");
 process.exit(fails ? 1 : 0);

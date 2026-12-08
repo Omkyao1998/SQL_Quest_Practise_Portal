@@ -110,11 +110,16 @@ details.card>summary{cursor:pointer}
 code.pin{font-size:14px;letter-spacing:2px;background:#f3f4f6;padding:2px 6px;border-radius:6px}
 .gbtn{min-height:44px;display:flex;justify-content:center;margin:14px 0 6px}
 .chip.hot,.card.hot{background:#fff4e5;border-color:#f5b041;color:#8a4b00}
+#netbar{position:fixed;top:0;left:0;right:0;height:3px;z-index:100;pointer-events:none;opacity:0;transition:opacity .2s;background:linear-gradient(90deg,transparent,#5b4bdb,transparent);background-size:40% 100%;background-repeat:no-repeat}
+#netbar.on{opacity:1;animation:netslide 1s linear infinite}@keyframes netslide{from{background-position:-40% 0}to{background-position:140% 0}}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid #c7c2f5;border-top-color:#5b4bdb;border-radius:50%;animation:spin .7s linear infinite;vertical-align:-2px;margin-right:6px}@keyframes spin{to{transform:rotate(360deg)}}
+.gbtn.busy{opacity:.45;pointer-events:none}
 </style>
 </head>
 <body>
 <header><div class="brand">SQL <span>Quest</span> <span class="muted small" style="font-weight:500">· Data-role placement prep</span></div><div id="hdr-stats"></div></header>
 <div id="viewbar"></div>
+<div id="netbar"></div>
 <div class="layout">
 <nav id="nav"></nav>
 <main id="main"></main>

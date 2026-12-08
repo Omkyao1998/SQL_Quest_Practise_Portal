@@ -18,12 +18,12 @@ const FIRST_ADMINS = ["omkar.gokhale@newtonschool.co"];   // become admin automa
 const PORTAL_URL = "https://omkyao1998.github.io/SQL_Quest_Practise_Portal/";            // scenario questions + rubrics are read from here
 const MAX_ATTEMPTS = 3;                       // scenario submissions per question per student
 const TOKEN_DAYS = 14;
-const VERSION = "3.0";
+const VERSION = "3.1";
 
 // Internal field names. In code a student's id is still called "roll"; it holds their @newtonschool.co email.
 const SHEETS = {
   Students: ["roll", "name", "batch", "roll_no", "status", "created", "last_active", "xp", "level", "solved", "easy", "medium", "hard",
-    "mcq", "scenario_avg", "scenario_done", "streak", "badges", "oa_best", "hints", "revealed", "exp_read", "state", "qsum"],
+    "mcq", "scenario_avg", "scenario_done", "streak", "badges", "oa_best", "hints", "revealed", "exp_read", "qsum", "state"],
   Faculty: ["username", "name", "role", "status", "created", "last_login", "added_by"],
   Signups: ["email", "name", "requested", "status", "decided_by", "decided_at", "decision", "last_try"],
   Submissions: ["id", "ts", "roll", "name", "batch", "qid", "area", "attempt", "answer", "status", "ai_score", "ai_feedback",
@@ -33,6 +33,7 @@ const SHEETS = {
 };
 // Column titles people see in the Sheet (where they differ from the field names).
 const LABELS = { Students: { roll: "email" }, Faculty: { username: "email" }, Submissions: { roll: "student_email" }, Log: { roll: "who" } };
+const HEAVY_LAST = { Students: "state" };   // big last column: skipped by ordinary reads (only one student's row ever needs it)
 function header_(name) { return SHEETS[name].map(k => (LABELS[name] || {})[k] || k); }
 
 // ---------------- entry points ----------------
@@ -58,25 +59,28 @@ const ACTIONS = {
   // ---- auth: Google sign-in only ----
   googleLogin(d) {
     const g = verifyGoogle_(d.credential), email = g.email;
+    const fac = table_("Faculty");
+    if (FIRST_ADMINS.indexOf(email) >= 0 && !fac.all().some(r => r.role === "admin" && r.status !== "disabled")) withLock_(() => {   // bootstrap the first admin
+      const f2 = table_("Faculty"), cur = f2.find("username", email);
+      if (!f2.all().some(r => r.role === "admin" && r.status !== "disabled")) { if (cur) f2.update(cur, { role: "admin", status: "active" }); else f2.append({ username: email, name: g.name, role: "admin", status: "active", created: new Date(), added_by: "FIRST_ADMINS" }); }
+    });
+    const f = table_("Faculty").find("username", email);
+    if (f) {
+      if (f.status === "disabled") throw new Error("Your account is disabled. Please contact the portal admin.");
+      const role = f.role === "admin" ? "admin" : "faculty";
+      table_("Faculty").update(f, { last_login: new Date(), name: f.name || g.name });
+      log_(email, "login", role);
+      return { ok: true, role, token: token_(email, role), profile: { username: email, email, name: f.name || g.name, role }, extras: extras_(role, email) };
+    }
+    const s = rowByKey_("Students", email);          // one row, not the whole class
+    if (s) {
+      if (s.obj.status === "disabled") throw new Error("Your account is disabled. Please contact your faculty.");
+      const first = !s.obj.last_active;
+      s.update({ last_active: new Date(), name: s.obj.name || g.name }); if (first) bumpBoard_();
+      return { ok: true, role: "student", token: token_(email, "student"), profile: { roll: email, email, name: s.obj.name || g.name, batch: s.obj.batch, rollNo: s.obj.roll_no },
+        state: readState_(s.obj.state), extras: extras_("student", email) };
+    }
     return withLock_(() => {
-      const fac = table_("Faculty");
-      if (FIRST_ADMINS.indexOf(email) >= 0 && !fac.all().some(r => r.role === "admin" && r.status !== "disabled") && !fac.find("username", email))
-        fac.append({ username: email, name: g.name, role: "admin", status: "active", created: new Date(), added_by: "FIRST_ADMINS" });   // bootstrap the first admin
-      const f = fac.find("username", email);
-      if (f) {
-        if (f.status === "disabled") throw new Error("Your account is disabled. Please contact the portal admin.");
-        if (FIRST_ADMINS.indexOf(email) >= 0 && f.role !== "admin" && !fac.all().some(r => r.role === "admin" && r.status !== "disabled")) f.role = "admin";
-        fac.update(f, { last_login: new Date(), name: f.name || g.name, role: f.role });
-        const role = f.role === "admin" ? "admin" : "faculty";
-        log_(email, "login", role);
-        return { ok: true, role, token: token_(email, role), profile: { username: email, email, name: f.name || g.name, role } };
-      }
-      const st = table_("Students"), s = st.find("roll", email);
-      if (s) {
-        if (s.status === "disabled") throw new Error("Your account is disabled. Please contact your faculty.");
-        st.update(s, { last_active: new Date(), name: s.name || g.name }); bumpBoard_();
-        return { ok: true, role: "student", token: token_(email, "student"), profile: { roll: email, email, name: s.name || g.name, batch: s.batch, rollNo: s.roll_no }, state: readState_(s.state) };
-      }
       const su = table_("Signups"); let r = su.find("email", email);
       if (!r) { r = su.append({ email, name: g.name, requested: new Date(), status: "pending" }); log_(email, "signup", g.name); }
       else su.update(r, { last_try: new Date(), name: r.name || g.name, status: r.status === "approved" ? "pending" : r.status });   // approved but account later removed: ask again
@@ -87,12 +91,12 @@ const ACTIONS = {
   me(d) {
     const s = auth_(d.token);
     if (s.r === "student") {
-      const r = table_("Students").find("roll", s.u);
+      const x = rowByKey_("Students", s.u), r = x && x.obj;
       if (!r || r.status === "disabled") throw new Error("Your account is not active. Please log in again or contact your faculty.");
-      return { ok: true, role: "student", profile: { roll: r.roll, email: r.roll, name: r.name, batch: r.batch, rollNo: r.roll_no }, state: readState_(r.state) };
+      return { ok: true, role: "student", profile: { roll: r.roll, email: r.roll, name: r.name, batch: r.batch, rollNo: r.roll_no }, state: readState_(r.state), extras: extras_("student", s.u) };
     }
     const f = table_("Faculty").find("username", s.u);
-    return { ok: true, role: s.r, profile: { username: f.username, email: f.username, name: f.name, role: s.r } };
+    return { ok: true, role: s.r, profile: { username: f.username, email: f.username, name: f.name, role: s.r }, extras: extras_(s.r, s.u) };
   },
 
   // ---- student progress ----
@@ -100,8 +104,8 @@ const ACTIONS = {
     const s = auth_(d.token, "student");
     const st = JSON.stringify(d.state || {}), sm = d.summary || {};
     if (st.length > 400000) throw new Error("Progress data too large");
-    return withLock_(() => {
-      const r = rowByKey_("Students", s.u);            // reads one row, not the whole sheet: this runs on every save
+    return (() => {                                    // no class-wide lock: each save touches only this student's row (checked before writing)
+      const r = rowByKey_("Students", s.u);
       if (!r || r.obj.status === "disabled") throw new Error("Your account is not active. Please log in again or contact your faculty.");
       const n = v => Math.max(0, Math.min(1e6, Number(v) || 0));
       r.update({ state: writeState_(st), qsum: JSON.stringify(d.qsum || {}).slice(0, 45000), last_active: new Date(),
@@ -109,7 +113,7 @@ const ACTIONS = {
         mcq: n(sm.mcq), streak: n(sm.streak), badges: n(sm.badges), oa_best: n(sm.oaBest), hints: n(sm.hints), revealed: n(sm.revealed), exp_read: n(sm.expRead) });
       if (d.event && d.event.type) log_(s.u, d.event.type, JSON.stringify(d.event).slice(0, 2000));
       return { ok: true };
-    });
+    })();
   },
 
   board(d) {
@@ -155,9 +159,7 @@ const ACTIONS = {
   // ---- custom MCQs (faculty-authored) ----
   mcqList(d) {
     const s = auth_(d.token);
-    const rows = table_("CustomMCQ").all().filter(r => s.r !== "student" || String(r.active) !== "false");
-    return { ok: true, rows: rows.map(r => ({ id: r.id, bank: r.bank, topic: r.topic, q: r.q, opts: [r.a, r.b, r.c, r.d], ans: +r.ans, explain: r.explain,
-      active: String(r.active) !== "false", author: r.author })) };
+    return { ok: true, rows: mcqRows_(s.r) };
   },
   mcqSave(d) {
     const s = auth_(d.token, "faculty"); const m = d.mcq || {};
@@ -184,7 +186,7 @@ const ACTIONS = {
   },
   student(d) {
     auth_(d.token, "faculty");
-    const r = table_("Students").find("roll", normId_(d.roll)); if (!r) throw new Error("Student not found");
+    const x = rowByKey_("Students", normId_(d.roll)), r = x && x.obj; if (!r) throw new Error("Student not found");
     return { ok: true, profile: { roll: r.roll, email: r.roll, name: r.name, batch: r.batch, status: r.status, rollNo: r.roll_no }, state: readState_(r.state),
       submissions: table_("Submissions").all().filter(x => x.roll === r.roll).map(subOut_),
       log: table_("Log").all().filter(x => x.roll === r.roll).slice(-60).map(x => ({ ts: x.ts, type: x.type, detail: x.detail })) };
@@ -434,6 +436,15 @@ function refreshScenarioAvg_(roll) {
   if (s) t.update(s, { scenario_avg: vals.length ? Math.round(10 * vals.reduce((a, b) => a + b, 0) / vals.length) / 10 : 0, scenario_done: vals.length });
 }
 
+function mcqRows_(role) {
+  return table_("CustomMCQ").all().filter(r => role !== "student" || String(r.active) !== "false").map(r => ({ id: r.id, bank: r.bank, topic: r.topic, q: r.q,
+    opts: [r.a, r.b, r.c, r.d], ans: +r.ans, explain: r.explain, active: String(r.active) !== "false", author: r.author }));
+}
+function extras_(role, email) {        // everything the page needs right after sign-in, in the same trip
+  const out = { mcq: mcqRows_(role) };
+  if (role === "student") out.subs = table_("Submissions").all().filter(r => r.roll === email).map(subOut_);
+  return out;
+}
 function subOut_(r) {
   return { id: r.id, ts: r.ts ? new Date(r.ts).toISOString() : "", roll: r.roll, name: r.name, batch: r.batch, qid: r.qid, area: r.area, attempt: +r.attempt,
     answer: r.answer, status: r.status, aiScore: r.ai_score === "" ? null : +r.ai_score, aiFeedback: safeParse_(r.ai_feedback),
@@ -471,19 +482,28 @@ function sheet_(ss, name) {
 
 function table_(name) {
   const sh = sheet_(SpreadsheetApp.getActiveSpreadsheet(), name);
-  const head = SHEETS[name];
-  const vals = sh.getDataRange().getValues();
+  const head = HEAVY_LAST[name] ? SHEETS[name].slice(0, -1) : SHEETS[name];   // e.g. Students without the big "state" column
+  const last = sh.getLastRow(), vals = last > 0 ? sh.getRange(1, 1, last, head.length).getValues() : [];
   const rows = [];
   for (let i = 1; i < vals.length; i++) {
-    const o = { _row: i + 1 }; head.forEach((h, j) => o[h] = vals[i][j] === undefined ? "" : vals[i][j]); rows.push(o);
+    const o = { _row: i + 1 }; head.forEach((h, j) => o[h] = vals[i][j] === undefined ? "" : vals[i][j]);
+    if (String(o[head[0]]) === "" && head.every(h => o[h] === "")) continue;   // skip blank rows
+    rows.push(o);
   }
+  const where = (r) => {                  // rows can move if someone else deleted one meanwhile: re-check the key before writing
+    if (String(sh.getRange(r._row, 1).getValue()) === String(r[head[0]])) return r._row;
+    const col = sh.getRange(1, 1, Math.max(1, sh.getLastRow()), 1).getValues();
+    for (let i = 1; i < col.length; i++) if (String(col[i][0]) === String(r[head[0]])) return (r._row = i + 1);
+    throw new Error("That record changed while you were working. Please reload and try again.");
+  };
   return {
     all: () => rows,
     find: (k, v) => rows.find(r => String(r[k]) === String(v)) || null,
-    append: (o) => { const arr = head.map(h => cell_(o[h])); sh.appendRow(arr); const n = Object.assign({ _row: rows.length + 2 }, o); rows.push(n); return n; },
+    append: (o) => { const arr = SHEETS[name].map(h => cell_(o[h])); sh.appendRow(arr); const n = Object.assign({ _row: sh.getLastRow() }, o); rows.push(n); return n; },
     update: (r, patch) => {
       Object.keys(patch).forEach(k => r[k] = patch[k]);
-      sh.getRange(r._row, 1, 1, head.length).setValues([head.map(h => cell_(r[h]))]);
+      sh.getRange(where(r), 1, 1, head.length).setValues([head.map(h => cell_(r[h]))]);
+      if (HEAVY_LAST[name] && patch[HEAVY_LAST[name]] !== undefined) sh.getRange(r._row, SHEETS[name].length).setValue(cell_(patch[HEAVY_LAST[name]]));
     },
     removeWhere: (fn) => {            // deletes matching rows bottom-up so row numbers stay valid
       const hit = rows.filter(fn).sort((a, b) => b._row - a._row);
@@ -502,7 +522,15 @@ function rowByKey_(name, key) {                // one row by first-column key, r
   if (row < 0) return null;
   const vals = sh.getRange(row, 1, 1, head.length).getValues()[0], obj = {};
   head.forEach((h, j) => obj[h] = vals[j] === undefined ? "" : vals[j]);
-  return { obj, update: (patch) => { Object.keys(patch).forEach(k => obj[k] = patch[k]); sh.getRange(row, 1, 1, head.length).setValues([head.map(h => cell_(obj[h]))]); } };
+  return { obj, update: (patch) => {
+    Object.keys(patch).forEach(k => obj[k] = patch[k]);
+    if (String(sh.getRange(row, 1).getValue()) !== String(key)) {          // the row moved (a delete happened meanwhile): find it again
+      const c = sh.getRange(1, 1, Math.max(1, sh.getLastRow()), 1).getValues(); row = -1;
+      for (let i = 1; i < c.length; i++) if (String(c[i][0]) === String(key)) { row = i + 1; break; }
+      if (row < 0) throw new Error("Your account is not active. Please log in again or contact your faculty.");
+    }
+    sh.getRange(row, 1, 1, head.length).setValues([head.map(h => cell_(obj[h]))]);
+  } };
 }
 
 function token_(user, role) {

@@ -220,19 +220,57 @@ function tableHTML(cols, rows, max) {
 const SESSION_KEY = "sqlquest_session";
 let SESSION = null; try { SESSION = JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch (e) { }
 const BACKEND = () => String(CFG.BACKEND_URL || CFG.LEADERBOARD_URL || "");
+const READS = new Set(["ping", "me", "board", "mcqList", "myScenario", "overview", "student", "submissions", "adminSummary", "adminStudents", "facultyList", "signupList", "adminLog"]);
+const READ_CACHE = {};
+let NET_BUSY = 0, NET_TIMER = null;
+function netBar(delta) {               // thin bar at the top while the server is working (only shows if a request takes > 0.25 s)
+  NET_BUSY = Math.max(0, NET_BUSY + delta);
+  const el = $("#netbar"); if (!el) return;
+  if (NET_BUSY > 0) { if (!NET_TIMER) NET_TIMER = setTimeout(() => el.classList.add("on"), 250); }
+  else { clearTimeout(NET_TIMER); NET_TIMER = null; el.classList.remove("on"); }
+}
 const Api = {
   enabled: () => /^https?:\/\//.test(BACKEND()),
-  async call(action, payload) {
+  async call(action, payload, quiet) {
     const body = Object.assign({ action, token: SESSION && SESSION.token }, payload || {});
+    if (!READS.has(action)) for (const k in READ_CACHE) delete READ_CACHE[k];   // something changed: next page view fetches fresh data
     let j;
+    if (!quiet) netBar(1);
     try {
       const r = await fetch(BACKEND(), { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) });
       j = await r.json();
-    } catch (e) { return { ok: false, offline: true, error: navigator.onLine === false ? "You seem to be offline. Check your internet connection and try again." : "Can't reach the class server right now. Try again in a minute; if it keeps happening, tell your faculty or the portal admin." }; }
+    } catch (e) {
+      if (!quiet) netBar(-1); return { ok: false, offline: true, error: navigator.onLine === false ? "You seem to be offline. Check your internet connection and try again." : "Can't reach the class server right now. Try again in a minute; if it keeps happening, tell your faculty or the portal admin." }; }
+    if (!quiet) netBar(-1);
     if (!j.ok && /log in again|expired/i.test(j.error || "") && !/Login$/.test(action)) { toast("Your session ended. Please log in again.", "bad"); logout(); }
     return j;
+  },
+  async read(action, payload) {        // pages open instantly from the last copy, then refresh quietly if anything changed
+    const k = action + "|" + JSON.stringify(payload || {}), c = READ_CACHE[k];
+    if (c && Date.now() - c.t < 5000) return c.j;
+    if (c) {
+      const hash = location.hash;
+      Api.call(action, payload, true).then(j => {
+        if (!j.ok) return;
+        const changed = JSON.stringify(j) !== JSON.stringify(c.j); READ_CACHE[k] = { j, t: Date.now() };
+        const busy = $("#modal").classList.contains("open") || (document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName));
+        if (changed && location.hash === hash && !busy) route();
+      });
+      return c.j;
+    }
+    if (INFLIGHT[k]) return INFLIGHT[k];            // same request already on its way: share it
+    INFLIGHT[k] = Api.call(action, payload).then(j => { delete INFLIGHT[k]; if (j.ok) READ_CACHE[k] = { j, t: Date.now() }; return j; });
+    return INFLIGHT[k];
   }
 };
+const INFLIGHT = {};
+function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }   // one render per navigation (hashchange calls route)
+function applyExtras(x) {              // MCQs and scenario answers arrive with sign-in / refresh: no extra trips
+  if (!x) return afterLogin();
+  CUSTOM_MCQ = x.mcq || [];
+  if (x.subs) applyScenario(x.subs);
+  return Promise.resolve();
+}
 function isFaculty() { return !!(SESSION && (SESSION.role === "faculty" || SESSION.role === "admin")); }
 function isAdmin() { return !!(SESSION && SESSION.role === "admin"); }
 function isStudentOnline() { return Api.enabled() && !!SESSION && SESSION.role === "student"; }
@@ -341,20 +379,21 @@ function loadGis() {
   });
 }
 async function onGoogleCredential(resp) {
-  if ($("#lg-err")) $("#lg-err").textContent = "Checking your Newton School account…";
+  if ($("#lg-err")) $("#lg-err").innerHTML = `<span class="spin"></span> Signing you in…`;
+  if ($("#gbtn")) $("#gbtn").classList.add("busy");
   const j = await Api.call("googleLogin", { credential: resp && resp.credential });
+  if ($("#gbtn")) $("#gbtn").classList.remove("busy");
   if (!j.ok) { if ($("#lg-err")) $("#lg-err").textContent = j.error || "Sign-in failed. Please try again."; return; }
-  if (j.pending) { PENDING = Object.assign({ rejected: !!j.rejected }, j.profile); location.hash = "#/pending"; route(); return; }
+  if (j.pending) { PENDING = Object.assign({ rejected: !!j.rejected }, j.profile); go("#/pending"); return; }
   PENDING = null;
   SESSION = { token: j.token, role: j.role, profile: j.profile };
   try { localStorage.setItem(SESSION_KEY, JSON.stringify(SESSION)); } catch (e) { }
   document.body.classList.remove("loggedout");
   if (j.role === "student") {
     S = mergeState(loadLocal(storeKey()), j.state); S.profile = j.profile; save();
-    await afterLogin(); checkBadges(); LB.push();
-    location.hash = "#/home";
-  } else { await afterLogin(); location.hash = j.role === "admin" ? "#/admin" : "#/f/overview"; }
-  route();
+    await applyExtras(j.extras); checkBadges(); LB.push();
+    go("#/home");
+  } else { await applyExtras(j.extras); go(j.role === "admin" ? "#/admin" : "#/f/overview"); }
 }
 function viewLogin() {
   document.body.classList.add("loggedout");
@@ -390,7 +429,7 @@ function accountModal() {
     <p class="small muted">You sign in with your Newton School Google account, and your progress is saved to your class account, so you can continue on any device. To change your name, batch or roll number, ask the admin.</p>
     <div class="row gap mt"><button class="btn warn" id="ac-out">Sign out</button><button class="btn" id="ac-close">Close</button></div>`);
   $("#ac-close").onclick = closeModal;
-  $("#ac-out").onclick = async () => { await LB.send(); closeModal(); logout(); };
+  $("#ac-out").onclick = () => { if (syncTimer || S.pendingSync) LB.send(); closeModal(); logout(); };   // the last save finishes in the background
 }
 
 
@@ -596,7 +635,7 @@ async function dashExtras() {
     <a class="card jdc" href="#/learn"><div class="row between"><b>Lessons read</b><span>${Object.keys(S.lessonRead || {}).length}/${LEARN.lessons.length}</span></div><div class="minibar"><div style="width:${Math.round(100 * Object.keys(S.lessonRead || {}).length / Math.max(1, LEARN.lessons.length))}%"></div></div></a>
   </div><div id="dash-board"></div>`;
   if (!isStudentOnline() && !VIEW) return;
-  const j = await Api.call("board", {});
+  const j = await Api.read("board", {});
   if (!j.ok || !$("#dash-board")) return;
   const me = S.profile || {}, idx = j.rows.findIndex(r => r.name === me.name && String(me.roll || "").split("@")[0].endsWith(r.rollTail));
   $("#dash-board").innerHTML = `<h2>Leaderboard <a class="small" href="#/board">see all →</a></h2><div class="card"><p>${idx >= 0 ? `You're <b>#${idx + 1}</b> of ${j.rows.length} students.` : "Solve a question to appear on the leaderboard."}</p>
@@ -611,8 +650,8 @@ async function viewBoard(params) {
   const batch = params.get("batch") || "";
   main().innerHTML = `<h1>🏆 Leaderboard</h1><div class="row gap mb"><input id="lb-batch" placeholder="Filter by batch" value="${esc(batch)}"><button class="btn" id="lb-go">Apply</button></div><div id="lb-out" class="card">Loading…</div>`;
   $("#lb-go").onclick = () => location.hash = "#/board?batch=" + encodeURIComponent($("#lb-batch").value.trim());
-  if (isStudentOnline()) await LB.send();
-  const j = await Api.call("board", { batch });
+  if (isStudentOnline() && (syncTimer || S.pendingSync)) LB.send();
+  const j = await Api.read("board", { batch });
   if (!j.ok) { $("#lb-out").innerHTML = `<p>${esc(j.error)}</p>`; return; }
   const me = S.profile || {};
   $("#lb-out").innerHTML = `<div class="tablewrap"><table class="lb"><thead><tr><th>#</th><th>Name</th><th>Batch</th><th>XP</th><th>Level</th><th>Solved</th><th>Hard</th><th>MCQ</th><th>Scenario avg</th><th>🔥</th><th>Best OA</th></tr></thead><tbody>
@@ -623,7 +662,7 @@ async function viewBoard(params) {
 // ---------- faculty ----------
 let FAC = { rows: null };
 async function facRows(force) {
-  if (!FAC.rows || force) { const j = await Api.call("overview"); if (!j.ok) throw new Error(j.error); FAC.rows = j.rows; FAC.pending = j.pendingReview; }
+  if (!FAC.rows || force) { const j = force ? await Api.call("overview") : await Api.read("overview"); if (!j.ok) throw new Error(j.error); FAC.rows = j.rows; FAC.pending = j.pendingReview; }
   return FAC.rows;
 }
 function ago(iso) { if (!iso) return "never"; const d = (Date.now() - new Date(iso)) / 864e5; return d < 1 ? "today" : d < 2 ? "yesterday" : Math.floor(d) + " days ago"; }
@@ -660,7 +699,7 @@ async function viewFacOverview(params) {
 }
 async function viewFacStudent(roll) {
   main().innerHTML = `<a class="linkbtn" href="#/f/overview">← All students</a><div id="fs">Loading…</div>`;
-  const j = await Api.call("student", { roll });
+  const j = await Api.read("student", { roll });
   if (!j.ok) { $("#fs").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
   const st = migrate(Object.assign(blank(), j.state || {})), solved = st.solved || {};
   const solvedIds = Object.keys(solved).map(Number);
@@ -700,7 +739,7 @@ async function viewFacQuestions() {
 async function viewFacReview(params) {
   const status = params.get("status") || (params.get("id") ? "" : "ai_graded"), only = params.get("id");
   main().innerHTML = `<h1>✅ Review scenario answers</h1><div class="row gap wrap mb">${[["ai_graded", "AI-marked (to review)"], ["pending", "Waiting for AI"], ["ai_error", "AI failed"], ["reviewed", "Reviewed"], ["", "All"]].map(([v, t]) => `<a class="tab ${v === status && !only ? "on" : ""}" href="#/f/review?status=${v}">${t}</a>`).join("")}</div><div id="fr">Loading…</div>`;
-  const j = await Api.call("submissions", { status: only ? "" : status });
+  const j = await Api.read("submissions", { status: only ? "" : status });
   if (!j.ok) { $("#fr").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
   const rows = only ? j.rows.filter(r => r.id === only) : j.rows;
   $("#fr").innerHTML = rows.length ? rows.map(r => { const q = SBY[r.qid] || { title: r.qid, rubric: [] }; return `<div class="card rv" data-id="${r.id}">
@@ -753,7 +792,7 @@ function adminTabs(on) {
 }
 async function viewAdminHome() {
   main().innerHTML = `<h1>🛡️ Admin panel</h1>${adminTabs("")}<div id="ah">Loading…</div>`;
-  const j = await Api.call("adminSummary"); if (!j.ok) { $("#ah").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
+  const j = await Api.read("adminSummary"); if (!j.ok) { $("#ah").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
   const st = j.students, fa = j.faculty, sb = j.subs, sg = j.signups || { pending: 0 }, chk = (good, txt, fix) => `<li>${good ? "✅" : "⚠️"} ${txt}${good || !fix ? "" : ` <span class="small muted">${fix}</span>`}</li>`;
   $("#ah").innerHTML = `<div class="stats4">
     <a class="card${sg.pending ? " hot" : ""}" href="#/admin/signups"><b>${sg.pending}</b><span>sign-up requests waiting</span></a>
@@ -780,7 +819,7 @@ async function viewAdminSignups(params) {
   <div class="row gap wrap mb">${[["pending", "Waiting"], ["approved", "Approved"], ["rejected", "Rejected"], ["all", "All"]].map(([v, t]) => `<a class="tab ${v === filt ? "on" : ""}" href="#/admin/signups?status=${v}">${t}</a>`).join("")}</div>
   <div class="card"><div class="bulkbar row gap wrap" id="sg-bulk"></div><div id="sg-list">Loading…</div></div>`;
   let rows = [], sel = {};
-  const load = async () => { const j = await Api.call("signupList"); if (!j.ok) { $("#sg-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return false; } rows = j.rows; return true; };
+  const load = async () => { const j = await Api.read("signupList"); if (!j.ok) { $("#sg-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return false; } rows = j.rows; return true; };
   const shown = () => rows.filter(r => filt === "all" || r.status === filt);
   const decide = async (emails, decision, batch) => {
     const r = decision === "remove" ? await Api.call("signupRemove", { emails }) : await Api.call("signupDecide", { emails, decision, batch: batch || "" });
@@ -834,7 +873,7 @@ async function viewAdminStudents(params) {
     <input type="search" id="as-s" placeholder="Search name, email or roll no" value="${esc(params.get("find") || "")}"><button class="btn" id="as-csv">⬇ Export CSV</button></div>
     <div class="bulkbar row gap wrap" id="as-bulk"></div><div id="as-list">Loading…</div></div>`;
   ADM.sel = {};
-  const load = async () => { const j = await Api.call("adminStudents"); if (!j.ok) { $("#as-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return false; } ADM.rows = j.rows; FAC.rows = null; return true; };
+  const load = async () => { const j = await Api.read("adminStudents"); if (!j.ok) { $("#as-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return false; } ADM.rows = j.rows; FAC.rows = null; return true; };
   const filtered = () => { const b = $("#as-batch").value, st = $("#as-st").value, q = $("#as-s").value.toLowerCase();
     return ADM.rows.filter(r => (!b || r.batch === b) && (!st || (st === "nopin" ? !r.activated : r.status === st)) && (!q || (r.name + " " + r.roll + " " + (r.rollNo || "")).toLowerCase().includes(q))); };
   const bulk = () => {
@@ -901,7 +940,7 @@ async function viewAdminFaculty(params) {
   <div class="card"><div id="af-list">Loading…</div></div>`;
   const me = SESSION.profile.username;
   const list = async () => {
-    const j = await Api.call("facultyList"); if (!j.ok) { $("#af-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
+    const j = await Api.read("facultyList"); if (!j.ok) { $("#af-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
     $("#af-list").innerHTML = `<div class="tablewrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Last sign-in</th><th>Added by</th><th></th></tr></thead><tbody>
     ${j.rows.map(r => `<tr><td><b>${esc(r.name)}</b>${r.username === me ? ` <span class="chip">you</span>` : ""}</td><td class="small">${esc(r.username)}</td><td>${r.role === "admin" ? "🛡️ Admin" : "Faculty"}</td>
       <td>${r.status === "disabled" ? `<span class="chip">disabled</span>` : "active"}</td><td class="small">${r.lastLogin ? new Date(r.lastLogin).toLocaleString() : "not yet"}</td><td class="small">${esc(r.addedBy || "")}</td>
@@ -928,7 +967,7 @@ async function viewAdminFaculty(params) {
 }
 async function viewAdminLog(params) {
   main().innerHTML = `<h1>🧾 Activity log</h1>${adminTabs("log")}<div class="card"><div class="filters"><select id="al-t"><option value="">All activity</option><option value="admin">Admin actions</option><option value="signup">Sign-up requests</option><option value="login">Staff sign-ins</option><option value="other">Student activity</option></select><input type="search" id="al-s" placeholder="Search who or what"></div><div id="al-list">Loading…</div></div>`;
-  const j = await Api.call("adminLog"); if (!j.ok) { $("#al-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
+  const j = await Api.read("adminLog"); if (!j.ok) { $("#al-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
   const draw = () => { const t = $("#al-t").value, q = $("#al-s").value.toLowerCase();
     const rows = j.rows.filter(r => (!t || (t === "other" ? ["admin", "signup", "login"].indexOf(r.type) < 0 : r.type === t)) && (!q || (r.who + " " + r.detail).toLowerCase().includes(q)));
     $("#al-list").innerHTML = rows.length ? `<p class="small muted">Latest ${j.rows.length} entries</p><div class="tablewrap"><table><thead><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead><tbody>${rows.map(r => `<tr><td class="nowrap small">${r.ts ? new Date(r.ts).toLocaleString() : ""}</td><td>${esc(r.who)}</td><td>${esc(r.type)}</td><td class="small">${esc(r.detail)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">Nothing here yet.</p>`; };
@@ -1396,8 +1435,8 @@ Engine.ready().then(r => {
 });
 if (SESSION) {
   // refresh progress from the server on every visit (another device may have added progress)
-  Api.call("me").then(j => { if (j.ok && j.role === "student") { S = mergeState(S, j.state); S.profile = j.profile; save(); afterLogin().then(() => { checkBadges(); save(); route(); LB.push(); }); } else if (j.ok) { SESSION.role = j.role; SESSION.profile = j.profile; try { localStorage.setItem(SESSION_KEY, JSON.stringify(SESSION)); } catch (e) { } afterLogin(); route(); } });
+  Api.call("me", null, true).then(j => { if (j.ok && j.role === "student") { S = mergeState(S, j.state); S.profile = j.profile; save(); applyExtras(j.extras).then(() => { checkBadges(); save(); route(); LB.push(); }); } else if (j.ok) { SESSION.role = j.role; SESSION.profile = j.profile; try { localStorage.setItem(SESSION_KEY, JSON.stringify(SESSION)); } catch (e) { } applyExtras(j.extras); route(); } });
 }
-if (!SESSION) { checkBadges(); save(); }
+if (!SESSION) { checkBadges(); save(); if (Api.enabled()) Api.call("ping", null, true); }   // wake the server up while the visitor reads the welcome page
 window.__SQLQ = { S: () => S, Engine, QS, compare, expected, decode, session: () => SESSION };
 })();
