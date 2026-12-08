@@ -4,7 +4,8 @@ Usage (from the repo root):
     python3 tools/build.py
 
 The backend URL is read from data/config.json ("backend_url"), so it survives rebuilds.
-Tests set the environment variable SQLQ_BACKEND (empty = offline mode) to build a copy that never touches the real server.
+The Google sign-in client ID is read from data/config.json ("google_client_id").
+Tests set SQLQ_BACKEND (empty = offline mode) and SQLQ_GOOGLE_CLIENT to build copies that never touch the real server.
 """
 import base64, json, os, sys
 
@@ -46,7 +47,8 @@ def main():
     assert "</script" not in sqljs.lower() and "</script" not in app.lower()
     html = open(P("src", "template.html"), encoding="utf-8").read()
     backend = os.environ["SQLQ_BACKEND"] if "SQLQ_BACKEND" in os.environ else (cfg.get("backend_url") or cfg.get("leaderboard_url", ""))
-    html = (html.replace("{{BACKEND_URL}}", backend)
+    gclient = os.environ["SQLQ_GOOGLE_CLIENT"] if "SQLQ_GOOGLE_CLIENT" in os.environ else cfg.get("google_client_id", "")
+    html = (html.replace("{{BACKEND_URL}}", backend).replace("{{GOOGLE_CLIENT_ID}}", gclient)
                 .replace("{{SQLJS}}", sqljs).replace("{{WASM}}", wasm)
                 .replace("{{DATA}}", djson).replace("{{APP}}", app))
     out = sys.argv[1] if len(sys.argv) > 1 else P("index.html")

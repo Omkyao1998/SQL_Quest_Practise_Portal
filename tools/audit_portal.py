@@ -12,8 +12,10 @@ AUDIT = {"pw": "ChangeMe@123"}
 STUDENT = ["#/home", "#/list", "#/list?world=w5", "#/q/1", "#/q/60", "#/q/100", "#/mcq", "#/mcq?bank=bigdata", "#/mcq?bank=de&i=29", "#/scenario", "#/scenario/s1",
            "#/scenario/b3", "#/learn", "#/learn?tab=interview", "#/learn/bd1", "#/learn/de8", "#/oa", "#/exp", "#/exp?id=1", "#/sandbox", "#/badges", "#/board", "#/guide", "#/welcome",
            "#/q/999", "#/scenario/zzz", "#/learn/zzz", "#/nonsense"]
-FACULTY = ["#/f/overview", "#/f/student/NST001", "#/f/student/NOPE", "#/f/questions", "#/f/review", "#/f/review?status=reviewed", "#/f/roster", "#/f/mcq", "#/f/team", "#/board",
-           "#/list", "#/learn", "#/admin", "#/admin/students", "#/admin/faculty", "#/admin/log"]
+FACULTY = ["#/f/overview", "#/f/student/riya.desai%40newtonschool.co", "#/f/student/NOPE", "#/f/questions", "#/f/review", "#/f/review?status=reviewed", "#/f/mcq", "#/f/team", "#/board",
+           "#/list", "#/learn", "#/admin", "#/admin/signups", "#/admin/signups?status=all", "#/admin/students", "#/admin/faculty", "#/admin/log"]
+GSTUB = """window.google = { accounts: { id: { initialize(o) { window.__gopts = o; }, disableAutoSelect() {}, prompt() {},
+  renderButton(el) { const b = document.createElement('button'); b.id = 'g-test'; b.textContent = 'Google (test)'; b.onclick = () => window.__gopts.callback({ credential: 'test|' + JSON.stringify(window.__nextUser || {}) }); el.appendChild(b); } } } };"""
 
 def serve():
     h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=ROOT); h.log_message = lambda *a, **k: None
@@ -33,7 +35,7 @@ CHECK_JS = """() => {
 }"""
 
 async def audit(b, url, routes, label, width, login=None):
-    ctx = await b.new_context(viewport={"width": width, "height": 900}); pg = await ctx.new_page()
+    ctx = await b.new_context(viewport={"width": width, "height": 900}); await ctx.add_init_script(GSTUB); pg = await ctx.new_page()
     errs, cons, fails = [], [], []
     pg.on("pageerror", lambda e: errs.append(str(e)))
     pg.on("console", lambda m: cons.append(m.text) if m.type == "error" else None)
@@ -56,23 +58,26 @@ async def audit(b, url, routes, label, width, login=None):
 async def main():
     p = os.path.join(ROOT, "_audit.html"); b = [sys.executable, os.path.join(ROOT, "tools", "build.py")]
     subprocess.run(b + [p], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, SQLQ_BACKEND=""))
-    subprocess.run(b + [os.path.join(ROOT, "_audit_api.html")], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, SQLQ_BACKEND=f"http://127.0.0.1:{PORT_API}/exec"))
+    subprocess.run(b + [os.path.join(ROOT, "_audit_api.html")], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, SQLQ_BACKEND=f"http://127.0.0.1:{PORT_API}/exec", SQLQ_GOOGLE_CLIENT="test-client"))
     api = subprocess.Popen(["node", os.path.join(ROOT, "tools", "mock_backend.js"), str(PORT_API)], stdout=subprocess.DEVNULL); time.sleep(1.2)
     port = serve(); local, online = f"http://127.0.0.1:{port}/_audit.html", f"http://127.0.0.1:{port}/_audit_api.html"
     report = {}
     async def prof(pg):
         await pg.click("#wl-student"); await pg.wait_for_selector("#pf-name"); await pg.fill("#pf-name", "Audit Student"); await pg.fill("#pf-roll", "A1"); await pg.click("#pf-save")
-    async def stu(pg):
-        await pg.click("#wl-student"); await pg.wait_for_selector("#lg-roll"); await pg.fill("#lg-roll", "NST001"); await pg.fill("#lg-pin", "2468"); await pg.click("#lg-sgo"); await pg.wait_for_timeout(1500)
-    async def adm(pg):
-        await pg.click("#wl-faculty"); await pg.wait_for_selector("#lg-user"); await pg.fill("#lg-user", "omkar"); pw_now = AUDIT["pw"]; await pg.fill("#lg-pass", pw_now); await pg.click("#lg-fgo"); await pg.wait_for_timeout(1500)
-        if await pg.locator("#mp-new").count(): await pg.fill("#mp-new", "Audit@12345"); await pg.fill("#mp-new2", "Audit@12345"); await pg.click("#mp-go"); await pg.wait_for_timeout(800); AUDIT["pw"] = "Audit@12345"
+    async def gsign(pg, email):
+        await pg.goto(pg.url.split("#")[0] + "#/login"); await pg.wait_for_selector("#g-test")
+        await pg.evaluate("u => window.__nextUser = u", {"email": email}); await pg.click("#g-test"); await pg.wait_for_timeout(1800)
+    async def stu(pg): await gsign(pg, "riya.desai@newtonschool.co")
+    async def adm(pg): await gsign(pg, "omkar.gokhale@newtonschool.co")
+    async def pend(pg): await gsign(pg, "new.person@newtonschool.co")
     try:
         async with async_playwright() as pw:
             chrome = shutil.which("google-chrome")
             b = await pw.chromium.launch(**({"executable_path": chrome} if chrome else {}), args=["--no-sandbox"])
             for w in (1320, 390):
-                report[f"local-student-{w}"] = await audit(b, local, STUDENT + ["#/login/faculty"], "local", w, prof)
+                report[f"local-student-{w}"] = await audit(b, local, STUDENT + ["#/login"], "local", w, prof)
+                report[f"online-locked-{w}"] = await audit(b, online, ["#/welcome", "#/login"], "lock", w, None)
+                report[f"online-pending-{w}"] = await audit(b, online, ["#/pending"], "pend", w, pend)
                 report[f"online-student-{w}"] = await audit(b, online, STUDENT, "stu", w, stu)
             report["online-admin-1320"] = await audit(b, online, FACULTY, "adm", 1320, adm)
             report["online-admin-390"] = await audit(b, online, FACULTY, "adm", 390, adm)

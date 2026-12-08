@@ -10,7 +10,8 @@
    BACKEND_URL: your Google Apps Script web-app URL (ends with /exec). Set it in data/config.json and rebuild.
    Empty = "local mode": no logins, progress stays in the browser.     */
 window.SQLQ_CONFIG = {
-  BACKEND_URL: "https://script.google.com/macros/s/AKfycbxFvwBWeI6EFYLEJVUa2MJDn_dRFRIpmQ4oLmUvtEt0vY9LP4PdIbdSKVFpp4xUqLdn/exec"
+  BACKEND_URL: "https://script.google.com/macros/s/AKfycbxFvwBWeI6EFYLEJVUa2MJDn_dRFRIpmQ4oLmUvtEt0vY9LP4PdIbdSKVFpp4xUqLdn/exec",
+  GOOGLE_CLIENT_ID: "819857027371-fk801fmhmn3s0bhqs472envv37irn656.apps.googleusercontent.com"   /* "Sign in with Google" client (public). Set google_client_id in data/config.json. */
 };
 /* ========================================================= */
 </script>
@@ -107,6 +108,8 @@ details.card>summary{cursor:pointer}
 .btn:disabled,input:disabled{opacity:.55;cursor:not-allowed}
 #viewbar:empty{display:none}#viewbar{position:sticky;top:0;z-index:20;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#1f2937;color:#fff;padding:8px 16px;font-size:14px}
 code.pin{font-size:14px;letter-spacing:2px;background:#f3f4f6;padding:2px 6px;border-radius:6px}
+.gbtn{min-height:44px;display:flex;justify-content:center;margin:14px 0 6px}
+.chip.hot,.card.hot{background:#fff4e5;border-color:#f5b041;color:#8a4b00}
 </style>
 </head>
 <body>
@@ -634,67 +637,75 @@ function endView(go) {
 function logout() {
   if (VIEW) endView(false);
   clearTimeout(syncTimer);
-  SESSION = null; try { localStorage.removeItem(SESSION_KEY); } catch (e) { }
+  SESSION = null; PENDING = null; try { localStorage.removeItem(SESSION_KEY); } catch (e) { }
+  try { if (window.google && google.accounts && google.accounts.id) google.accounts.id.disableAutoSelect(); } catch (e) { }
   S = blank(); CUSTOM_MCQ = []; MY_SUBS = []; FAC = { rows: null };
   location.hash = "#/welcome"; route();
 }
 
-// ---------- login page ----------
-function viewLogin(role) {
+// ---------- Google sign-in (Newton School accounts only) ----------
+const GOOGLE_CLIENT_ID = String(CFG.GOOGLE_CLIENT_ID || "");
+const NEWTON_DOMAIN = "newtonschool.co";
+let PENDING = null;   // { email, name, rejected } after a sign-in that still waits for admin approval
+function loadGis() {
+  if (window.google && google.accounts && google.accounts.id) return Promise.resolve(true);
+  return new Promise(res => {
+    const s = document.createElement("script"); s.src = "https://accounts.google.com/gsi/client"; s.async = true;
+    s.onload = () => res(true); s.onerror = () => res(false); document.head.appendChild(s);
+    setTimeout(() => res(!!(window.google && google.accounts)), 12000);
+  });
+}
+async function onGoogleCredential(resp) {
+  if ($("#lg-err")) $("#lg-err").textContent = "Checking your Newton School account…";
+  const j = await Api.call("googleLogin", { credential: resp && resp.credential });
+  if (!j.ok) { if ($("#lg-err")) $("#lg-err").textContent = j.error || "Sign-in failed. Please try again."; return; }
+  if (j.pending) { PENDING = Object.assign({ rejected: !!j.rejected }, j.profile); location.hash = "#/pending"; route(); return; }
+  PENDING = null;
+  SESSION = { token: j.token, role: j.role, profile: j.profile };
+  try { localStorage.setItem(SESSION_KEY, JSON.stringify(SESSION)); } catch (e) { }
+  document.body.classList.remove("loggedout");
+  if (j.role === "student") {
+    S = mergeState(loadLocal(storeKey()), j.state); S.profile = j.profile; save();
+    await afterLogin(); checkBadges(); LB.push();
+    location.hash = "#/home";
+  } else { await afterLogin(); location.hash = j.role === "admin" ? "#/admin" : "#/f/overview"; }
+  route();
+}
+function viewLogin() {
   document.body.classList.add("loggedout");
-  const fac = role === "f";
   main().innerHTML = `<div class="loginwrap"><div class="card loginbox">
     <a class="linkbtn small" href="#/welcome">← Back</a>
-    <div class="brand big">SQL <span>Quest</span></div><p class="muted">Placement practice for data roles: SQL, DBMS, Big Data and interview prep.</p>
-    <div class="tabs2"><button class="tab ${fac ? "" : "on"}" data-lt="s">🎓 Student</button><button class="tab ${fac ? "on" : ""}" data-lt="f">👩‍🏫 Faculty / Admin</button></div>
-    <div id="lg-s" ${fac ? "hidden" : ""}><label>Roll number<input id="lg-roll" autocomplete="username" maxlength="30"></label>
-      <label>PIN<input id="lg-pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="6"></label>
-      <p class="small muted">First time here? Type a new 4 to 6 digit PIN. It becomes your PIN, so remember it. Forgot it later? Your faculty can reset it.</p>
-      <button class="btn primary wide" id="lg-sgo">Log in</button></div>
-    <div id="lg-f" ${fac ? "" : "hidden"}><p class="small muted">Faculty and admins log in here with the username and password from the portal admin.</p><label>Username<input id="lg-user" autocomplete="username" maxlength="30"></label>
-      <label>Password<input id="lg-pass" type="password" autocomplete="current-password"></label>
-      <button class="btn primary wide" id="lg-fgo">Log in</button></div>
-    <div class="err" id="lg-err"></div></div></div>`;
-  main().querySelectorAll("[data-lt]").forEach(b => b.onclick = () => {
-    main().querySelectorAll("[data-lt]").forEach(x => x.classList.toggle("on", x === b));
-    $("#lg-s").hidden = b.dataset.lt !== "s"; $("#lg-f").hidden = b.dataset.lt !== "f"; $("#lg-err").textContent = "";
+    <div class="brand big">SQL <span>Quest</span></div><h2>Sign in</h2>
+    <p>SQL Quest is only for <b>Newton School</b>. Use your <b>@${NEWTON_DOMAIN}</b> Google account. Students, faculty and admins all use the same button.</p>
+    <div id="gbtn" class="gbtn">Loading Google sign-in…</div><div class="err" id="lg-err"></div>
+    <p class="small muted">First time here? After you sign in, an admin approves your account; until then you'll see a "waiting for approval" page. Google only shares your name and email with SQL Quest. <a href="privacy.html" target="_blank" rel="noopener">Privacy</a></p></div></div>`;
+  if (!GOOGLE_CLIENT_ID) { $("#gbtn").innerHTML = `<div class="notice">Google sign-in isn't set up for this copy of the portal.</div>`; return; }
+  loadGis().then(loaded => {
+    if (!$("#gbtn")) return;
+    if (!loaded || !(window.google && google.accounts && google.accounts.id)) { $("#gbtn").innerHTML = `<div class="notice">Couldn't load Google sign-in. Check your internet connection (some networks block accounts.google.com), then reload the page.</div>`; return; }
+    google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: onGoogleCredential, hd: NEWTON_DOMAIN, auto_select: false, cancel_on_tap_outside: true, context: "signin", ux_mode: "popup" });
+    $("#gbtn").innerHTML = "";
+    google.accounts.id.renderButton($("#gbtn"), { theme: "filled_blue", size: "large", text: "signin_with", shape: "pill", logo_alignment: "left", width: 280 });
   });
-  const go = async (action, payload, btn) => {
-    btn.disabled = true; $("#lg-err").textContent = "Checking…";
-    const j = await Api.call(action, payload); btn.disabled = false;
-    if (!j.ok) { $("#lg-err").textContent = j.error || "Login failed"; return; }
-    SESSION = { token: j.token, role: j.role, profile: j.profile };
-    try { localStorage.setItem(SESSION_KEY, JSON.stringify(SESSION)); } catch (e) { }
-    document.body.classList.remove("loggedout");
-    if (j.role === "student") {
-      S = mergeState(loadLocal(storeKey()), j.state); S.profile = j.profile; save();
-      if (j.first) toast("PIN set. Welcome to SQL Quest! 🎉", "good");
-      await afterLogin(); checkBadges(); LB.push();
-      location.hash = "#/home";
-    } else {
-      SESSION.mustChange = !!j.mustChange; try { localStorage.setItem(SESSION_KEY, JSON.stringify(SESSION)); } catch (e) { }
-      await afterLogin(); location.hash = j.role === "admin" ? "#/admin" : "#/f/overview";
-      if (j.mustChange) TEMP_PW = payload.password;
-    }
-    route();
-  };
-  $("#lg-sgo").onclick = () => go("studentLogin", { roll: $("#lg-roll").value, pin: $("#lg-pin").value }, $("#lg-sgo"));
-  $("#lg-fgo").onclick = () => go("facultyLogin", { username: $("#lg-user").value, password: $("#lg-pass").value }, $("#lg-fgo"));
-  ["lg-roll", "lg-pin"].forEach(id => $("#" + id).addEventListener("keydown", e => { if (e.key === "Enter") $("#lg-sgo").click(); }));
-  ["lg-user", "lg-pass"].forEach(id => $("#" + id).addEventListener("keydown", e => { if (e.key === "Enter") $("#lg-fgo").click(); }));
+}
+function viewPending() {
+  document.body.classList.add("loggedout");
+  const p = PENDING || {};
+  main().innerHTML = `<div class="loginwrap"><div class="card loginbox"><div class="brand big">SQL <span>Quest</span></div>
+    ${!p.email ? `<h2>Sign in first</h2><p>Please sign in with your Newton School Google account.</p>`
+      : p.rejected ? `<h2>Access not approved</h2><p>The request for <b>${esc(p.email)}</b> was not approved. If you think this is a mistake, please contact the SQL Quest admin.</p>`
+      : `<h2>⏳ Waiting for approval</h2><p>Thanks, <b>${esc(p.name || "")}</b>. Your Newton School account <b>${esc(p.email)}</b> is verified and your request has reached the admins.</p><p>You'll get in as soon as an admin approves you. Come back and sign in again later.</p>`}
+    <div class="row gap wrap mt"><a class="btn primary" href="#/login">Sign in again</a><a class="btn" href="#/welcome">Start page</a></div></div></div>`;
 }
 
 function accountModal() {
   if (isFaculty()) { location.hash = "#/f/team"; return; }  // faculty and admins
   const p = S.profile || {};
-  openModal(`<h2>My account</h2><p><b>${esc(p.name)}</b><br><span class="muted">Roll ${esc(p.roll)} · Batch ${esc(p.batch || "-")}</span></p>
-    <p class="small muted">Your progress is saved to your class account, so you can log in from any device.</p>
-    <details><summary>Change PIN</summary><label>Current PIN<input id="ac-old" type="password" inputmode="numeric" maxlength="6"></label>
-    <label>New PIN (4 to 6 digits)<input id="ac-new" type="password" inputmode="numeric" maxlength="6"></label><button class="btn small" id="ac-pin">Update PIN</button></details>
-    <div class="err" id="ac-err"></div><div class="row gap mt"><button class="btn warn" id="ac-out">Log out</button><button class="btn" id="ac-close">Close</button></div>`);
+  openModal(`<h2>My account</h2><p><b>${esc(p.name)}</b><br><span class="muted">${esc(p.email || p.roll || "")}${p.rollNo ? " · Roll " + esc(p.rollNo) : ""} · Batch ${esc(p.batch || "-")}</span></p>
+    <p class="small muted">You sign in with your Newton School Google account, and your progress is saved to your class account, so you can continue on any device. To change your name, batch or roll number, ask the admin.</p>
+    <div class="row gap mt"><button class="btn warn" id="ac-out">Sign out</button><button class="btn" id="ac-close">Close</button></div>`);
   $("#ac-close").onclick = closeModal;
   $("#ac-out").onclick = async () => { await LB.send(); closeModal(); logout(); };
-  $("#ac-pin").onclick = async () => { const j = await Api.call("changePin", { oldPin: $("#ac-old").value, newPin: $("#ac-new").value }); $("#ac-err").textContent = j.ok ? "PIN updated ✔" : j.error; };
 }
 
 
@@ -719,38 +730,35 @@ function viewWelcome() {
     <p>Practise the SQL, DBMS, Big Data and interview skills that companies test for <b>Data Analyst, Business Analyst, BI, Data Science and Data Engineering</b> roles, step by step and in a game-like way.</p>
     <div class="row gap wrap mt">${signedIn
       ? `<a class="btn primary big" href="${isAdmin() ? "#/admin" : isFaculty() ? "#/f/overview" : "#/home"}">Go to my dashboard →</a>`
-      : `<button class="btn primary big" id="wl-student">🎓 I'm a Student</button><button class="btn big" id="wl-faculty">👩‍🏫 Faculty / Admin</button>`}</div>${!online && !signedIn ? `<p class="small muted mt">Faculty and admin logins switch on once the class server is connected.</p>` : ""}
+      : online ? `<a class="btn primary big" id="wl-signin" href="#/login">Sign in with your Newton School account</a>` : `<button class="btn primary big" id="wl-student">🎓 Start practising</button>`}</div>
+    ${online && !signedIn ? `<p class="small muted mt">For Newton School students, faculty and admins only. Sign in with your <b>@${NEWTON_DOMAIN}</b> Google account.</p>` : ""}
   </section>
   <h2>What's inside</h2>
   <div class="grid features">${feats.map(f => `<div class="card feat"><div class="ficon">${f[0]}</div><b>${esc(f[1])}</b><p class="small muted">${esc(f[2])}</p></div>`).join("")}</div>
   <h2>How to get started</h2>
   <div class="grid2"><div class="card"><h3>🎓 Students</h3><ol>${online
-      ? `<li>Your admin adds your roll number to the class list.</li><li>Click <b>I'm a Student</b>, type your roll number and choose a 4 to 6 digit PIN the first time. That becomes your PIN.</li><li>Practise a little every day, earn XP and climb the leaderboard. Your progress is saved to your account on any device.</li>`
+      ? `<li>Click <b>Sign in</b> and choose your <b>@${NEWTON_DOMAIN}</b> Google account.</li><li>The first time, your request goes to the admins. Once they approve you (or if they already added you), you're in.</li><li>Practise a little every day, earn XP and climb the leaderboard. Your progress is saved to your account on any device.</li>`
       : `<li>Click <b>I'm a Student</b> and enter your name.</li><li>Start with World 1 in SQL Practice and work your way up.</li><li>Your progress is saved in this browser.</li>`}</ol></div>
     <div class="card"><h3>👩‍🏫 Faculty & admins</h3><ol>${online
-      ? `<li>Click <b>Faculty / Admin</b> and log in with the username and password your admin gave you. Change the temporary password when asked.</li><li>Track progress, find weak topics, review scenario marks, reset forgotten PINs and add your own MCQs.</li><li><b>Admins</b> also get the Admin panel: add, edit, move or remove students and faculty accounts.</li>`
+      ? `<li>Sign in with your <b>@${NEWTON_DOMAIN}</b> Google account. An admin approves you as faculty (or adds you in advance).</li><li>Track progress, find weak topics, review scenario marks and add your own MCQs.</li><li><b>Admins</b> also approve sign-up requests and manage student and faculty accounts.</li>`
       : `<li>Faculty logins need a one-time setup of the class backend (a Google Sheet, about 20 minutes).</li><li>After that, faculty can track every student and review AI marks.</li>`}</ol></div></div>
-  <p class="small muted mt">All practice data is fictional. Company names on questions show where a skill appears in job descriptions, not that the company asked that exact question.</p></div>`;
-  if ($("#wl-student")) $("#wl-student").onclick = () => { if (online) location.hash = "#/login/student"; else profileModal(true); };
-  if ($("#wl-faculty")) $("#wl-faculty").onclick = () => location.hash = "#/login/faculty";
+  <p class="small muted mt">All practice data is fictional. Company names on questions show where a skill appears in job descriptions, not that the company asked that exact question.${online ? ` · <a href="privacy.html" target="_blank" rel="noopener">Privacy</a>` : ""}</p></div>`;
+  if ($("#wl-student")) $("#wl-student").onclick = () => profileModal(true);
 }
 function viewFacultyOff() {
   document.body.classList.add("loggedout");
   main().innerHTML = `<div class="loginwrap"><div class="card loginbox"><a class="linkbtn small" href="#/welcome">← Back</a>
-    <div class="brand big">SQL <span>Quest</span></div><h2>👩‍🏫 Faculty / Admin login</h2>
-    <div class="notice"><b>Logins aren't connected yet.</b> The portal admin still has to finish the one-time server setup (a Google Sheet with a small script). Until then nobody can log in, but students can practise everything without an account.</div>
-    <label>Username<input id="lg-user" disabled placeholder="Available after setup"></label><label>Password<input type="password" id="lg-pass" disabled></label>
-    <button class="btn primary wide" disabled>Log in</button>
-    <div class="row gap wrap mt"><a class="btn" href="#/welcome">← Back to the start page</a></div>
-    <p class="small muted mt">Are you the portal admin? <a href="https://github.com/Omkyao1998/SQL_Quest_Practise_Portal/blob/main/docs/BACKEND_SETUP.md" target="_blank" rel="noopener">Setup steps (opens GitHub in a new tab)</a></p></div></div>`;
+    <div class="brand big">SQL <span>Quest</span></div><h2>Sign in</h2>
+    <div class="notice"><b>Sign-in isn't connected in this copy.</b> This offline copy of SQL Quest has no class server, so there are no accounts. You can still practise everything from the start page.</div>
+    <div class="row gap wrap mt"><a class="btn" href="#/welcome">← Back to the start page</a></div></div></div>`;
 }
 // ---------- navigation ----------
 function renderNav() {
   const stu = [["#/home", "🏠 My Dashboard"], ["#/list", "🧩 SQL Practice (100)"], ["#/mcq", "📘 MCQ Quiz"], ["#/scenario", "✍️ Scenario Questions"], ["#/learn", "📚 Big Data & DE"],
     ["#/oa", "⏱ OA Simulator"], ["#/exp", "🗣 Interview Experiences"], ["#/sandbox", "🧪 Playground"], ["#/badges", "🏅 Badges"], ["#/board", "🏆 Leaderboard"], ["#/guide", "📄 Cheat sheet"], ["#/welcome", "ℹ️ About SQL Quest"]];
-  const fac = [["#/f/overview", "📋 Students"], ["#/f/questions", "📈 Question analytics"], ["#/f/review", "✅ Review answers"], ["#/f/roster", "🔢 Student PINs"],
-    ["#/f/mcq", "➕ MCQ manager"], ["#/board", "🏆 Leaderboard"], ["#/f/team", "🔑 My password"]];
-  const adm = [["#/admin", "🛡️ Admin home"], ["#/admin/students", "🎓 Manage students"], ["#/admin/faculty", "👩‍🏫 Manage faculty"], ["#/admin/log", "🧾 Activity log"]];
+  const fac = [["#/f/overview", "📋 Students"], ["#/f/questions", "📈 Question analytics"], ["#/f/review", "✅ Review answers"],
+    ["#/f/mcq", "➕ MCQ manager"], ["#/board", "🏆 Leaderboard"], ["#/f/team", "👤 My account"]];
+  const adm = [["#/admin", "🛡️ Admin home"], ["#/admin/signups", "📝 Sign-up requests"], ["#/admin/students", "🎓 Manage students"], ["#/admin/faculty", "👩‍🏫 Manage faculty"], ["#/admin/log", "🧾 Activity log"]];
   const content = [["#/list", "🧩 SQL Practice"], ["#/mcq", "📘 MCQ Quiz"], ["#/scenario", "✍️ Scenario Questions"], ["#/learn", "📚 Big Data & DE"], ["#/exp", "🗣 Interview Experiences"], ["#/guide", "📄 Cheat sheet"], ["#/welcome", "ℹ️ About SQL Quest"]];
   const link = ([h, t]) => `<a href="${h}">${t}</a>`;
   $("#nav").innerHTML = (isFaculty() && !VIEW ? (isAdmin() ? `<div class="navhead">Admin</div>${adm.map(link).join("")}` : "") + `<div class="navhead">Faculty</div>${fac.map(link).join("")}<div class="navhead">Student content</div>${content.map(link).join("")}` : stu.map(link).join("")) +
@@ -905,7 +913,7 @@ async function dashExtras() {
   if (!isStudentOnline() && !VIEW) return;
   const j = await Api.call("board", {});
   if (!j.ok || !$("#dash-board")) return;
-  const me = S.profile || {}, idx = j.rows.findIndex(r => r.name === me.name && String(me.roll || "").endsWith(r.rollTail));
+  const me = S.profile || {}, idx = j.rows.findIndex(r => r.name === me.name && String(me.roll || "").split("@")[0].endsWith(r.rollTail));
   $("#dash-board").innerHTML = `<h2>Leaderboard <a class="small" href="#/board">see all →</a></h2><div class="card"><p>${idx >= 0 ? `You're <b>#${idx + 1}</b> of ${j.rows.length} students.` : "Solve a question to appear on the leaderboard."}</p>
     <table class="lb"><tbody>${j.rows.slice(0, 5).map((r, k) => `<tr class="${k === idx ? "me" : ""}"><td>${["🥇", "🥈", "🥉"][k] || k + 1}</td><td>${esc(r.name)}</td><td class="muted">${esc(r.batch)}</td><td><b>${r.xp}</b> XP</td></tr>`).join("")}</tbody></table></div>`;
 }
@@ -923,7 +931,7 @@ async function viewBoard(params) {
   if (!j.ok) { $("#lb-out").innerHTML = `<p>${esc(j.error)}</p>`; return; }
   const me = S.profile || {};
   $("#lb-out").innerHTML = `<div class="tablewrap"><table class="lb"><thead><tr><th>#</th><th>Name</th><th>Batch</th><th>XP</th><th>Level</th><th>Solved</th><th>Hard</th><th>MCQ</th><th>Scenario avg</th><th>🔥</th><th>Best OA</th></tr></thead><tbody>
-    ${j.rows.map((r, k) => `<tr class="${!isFaculty() && r.name === me.name && String(me.roll || "").endsWith(r.rollTail) ? "me" : ""}"><td>${["🥇", "🥈", "🥉"][k] || k + 1}</td><td>${esc(r.name)}</td><td>${esc(r.batch)}</td><td><b>${r.xp}</b></td><td>${esc(r.level)}</td><td>${r.solved}</td><td>${r.hard}</td><td>${r.mcq}</td><td>${r.scenarioAvg || "-"}</td><td>${r.streak}</td><td>${r.oaBest}%</td></tr>`).join("")}</tbody></table></div>
+    ${j.rows.map((r, k) => `<tr class="${!isFaculty() && r.name === me.name && String(me.roll || "").split("@")[0].endsWith(r.rollTail) ? "me" : ""}"><td>${["🥇", "🥈", "🥉"][k] || k + 1}</td><td>${esc(r.name)}</td><td>${esc(r.batch)}</td><td><b>${r.xp}</b></td><td>${esc(r.level)}</td><td>${r.solved}</td><td>${r.hard}</td><td>${r.mcq}</td><td>${r.scenarioAvg || "-"}</td><td>${r.streak}</td><td>${r.oaBest}%</td></tr>`).join("")}</tbody></table></div>
     <div class="small muted">${j.rows.length} students · updated ${new Date().toLocaleTimeString()}</div>`;
 }
 
@@ -972,8 +980,8 @@ async function viewFacStudent(roll) {
   const st = migrate(Object.assign(blank(), j.state || {})), solved = st.solved || {};
   const solvedIds = Object.keys(solved).map(Number);
   const mcqC = b => allMcq().filter(m => m.bank === b && st.mcq[m.id]).length;
-  $("#fs").innerHTML = `<div class="row between wrap"><h1>${esc(j.profile.name)} <span class="muted small">${esc(j.profile.roll)} · ${esc(j.profile.batch)}</span></h1>
-    <div class="row gap">${isAdmin() ? `<button class="btn small primary" id="fs-view">👁 View as student</button>` : ""}<button class="btn small" id="fs-pin">Reset PIN</button>${isAdmin() ? `<button class="btn small warn" id="fs-dis">${j.profile.status === "disabled" ? "Enable account" : "Disable account"}</button>` : ""}</div></div>
+  $("#fs").innerHTML = `<div class="row between wrap"><h1>${esc(j.profile.name)} <span class="muted small">${esc(j.profile.email || j.profile.roll)}${j.profile.rollNo ? " · " + esc(j.profile.rollNo) : ""} · ${esc(j.profile.batch)}</span></h1>
+    <div class="row gap">${isAdmin() ? `<button class="btn small primary" id="fs-view">👁 View as student</button>` : ""}${isAdmin() ? `<button class="btn small warn" id="fs-dis">${j.profile.status === "disabled" ? "Enable account" : "Disable account"}</button>` : ""}</div></div>
   <div class="stats4"><div class="card"><b>${solvedIds.length}</b><span>SQL solved</span></div><div class="card"><b>${Object.keys(st.mcq).filter(k => st.mcq[k]).length}</b><span>MCQs correct</span></div>
     <div class="card"><b>${j.submissions.length}</b><span>scenario answers</span></div><div class="card"><b>${Object.keys(st.revealed || {}).length}</b><span>solutions seen</span></div><div class="card"><b>${(st.oa || []).length}</b><span>OA attempts</span></div></div>
   <h2>SQL progress by world</h2><div class="grid jd">${WORLDS.map(w => { const qs = QS.filter(q => q.world === w.name), d = qs.filter(q => solved[q.id]).length; return `<div class="card"><b>${esc(w.name)}</b><div class="minibar"><div style="width:${Math.round(100 * d / qs.length)}%"></div></div><span class="small">${d}/${qs.length}</span></div>`; }).join("")}</div>
@@ -983,7 +991,6 @@ async function viewFacStudent(roll) {
     <td>${s ? (s.revealed || st.revealed[q.id] ? "Solved after viewing solution" : "✔ Solved") : st.revealed[q.id] ? "Viewed solution" : "Trying"}</td><td>${st.attempts[q.id] || 0}</td><td>${st.hints[q.id] || 0}</td><td>${s ? s.xp : "-"}</td>
     <td>${s && s.query ? `<details><summary class="small">view</summary><pre class="mono small">${esc(s.query)}</pre></details>` : ""}</td></tr>`; }).join("") || `<tr><td colspan="8" class="muted">No attempts yet.</td></tr>`}</tbody></table></div>
   <h2>Scenario answers</h2>${j.submissions.length ? j.submissions.map(r => `<div class="card"><div class="row between wrap"><b>${esc((SBY[r.qid] || {}).title || r.qid)}</b><span>Attempt ${r.attempt} · ${r.finalScore != null ? `<b>${r.finalScore}/10</b>` : r.status}</span></div><p class="small pre">${esc(r.answer)}</p><a class="small" href="#/f/review?id=${r.id}">Review / change mark →</a></div>`).join("") : `<p class="muted">None yet.</p>`}`;
-  $("#fs-pin").onclick = async function () { if (this.dataset.c !== "1") { this.dataset.c = "1"; this.textContent = "Click again to confirm"; return; } const r = await Api.call("resetPin", { roll }); toast(r.ok ? "PIN reset. The student sets a new PIN at next login." : esc(r.error), r.ok ? "good" : "bad"); this.textContent = "Reset PIN"; this.dataset.c = ""; };
   if ($("#fs-view")) $("#fs-view").onclick = () => startView(roll);
   if ($("#fs-dis")) $("#fs-dis").onclick = async () => { const r = await Api.call("setStatus", { roll, status: j.profile.status === "disabled" ? "active" : "disabled" }); if (r.ok) { FAC.rows = null; viewFacStudent(roll); } else toast(esc(r.error), "bad"); };
 }
@@ -1024,19 +1031,6 @@ async function viewFacReview(params) {
     card.querySelector(".rv-ai").onclick = async () => { toast("Re-running AI…"); const r = await Api.call("regrade", { id }); toast(r.ok ? "Done" : esc(r.error), r.ok ? "good" : "bad"); if (r.ok) viewFacReview(params); };
   });
 }
-async function viewFacRoster() {
-  main().innerHTML = `<h1>🔢 Student PINs</h1><p class="muted">A student forgot their PIN? Reset it here. They choose a new PIN the next time they log in.${isAdmin() ? ` To add, edit or remove students, use <a href="#/admin/students">Manage students</a>.` : " To add or remove students, ask the portal admin."}</p>
-  <div class="card"><input type="search" id="ro-s" placeholder="Search name or roll"><div id="ro-list" class="mt">Loading…</div></div>`;
-  const list = async () => {
-    let rows; try { rows = await facRows(); } catch (e) { $("#ro-list").innerHTML = esc(e.message); return; }
-    const q = ($("#ro-s").value || "").toLowerCase(), shown = rows.filter(r => !q || (r.name + " " + r.roll).toLowerCase().includes(q));
-    $("#ro-list").innerHTML = `<p class="small muted">${rows.length} students · ${rows.filter(r => r.activated).length} have set a PIN</p><div class="tablewrap"><table><thead><tr><th>Roll</th><th>Name</th><th>Batch</th><th>PIN set</th><th></th></tr></thead><tbody>
-      ${shown.map(r => `<tr><td>${esc(r.roll)}</td><td>${esc(r.name)}</td><td>${esc(r.batch)}</td><td>${r.activated ? "✔" : "-"}</td><td><button class="btn small" data-reset="${esc(r.roll)}">Reset PIN</button></td></tr>`).join("")}</tbody></table></div>`;
-    $("#ro-list").querySelectorAll("[data-reset]").forEach(b => b.onclick = async function () { if (this.dataset.c !== "1") { this.dataset.c = "1"; this.textContent = "Confirm?"; return; } const r = await Api.call("resetPin", { roll: b.dataset.reset }); toast(r.ok ? "PIN reset ✔" : esc(r.error), r.ok ? "good" : "bad"); FAC.rows = null; list(); });
-  };
-  $("#ro-s").oninput = list;
-  list();
-}
 async function viewFacMCQ(params) {
   const editId = params.get("edit") || "";
   main().innerHTML = `<h1>➕ MCQ manager</h1><div class="card"><h3 id="fm-title">Add a new MCQ</h3>
@@ -1060,47 +1054,28 @@ async function viewFacMCQ(params) {
   };
 }
 async function viewFacTeam() {
-  main().innerHTML = `<h1>🔑 My password</h1>
-  <div class="card"><p><b>${esc(SESSION.profile.name)}</b><br><span class="muted">Username ${esc(SESSION.profile.username)} · ${isAdmin() ? "Admin" : "Faculty"}</span></p>
-    <h3>Change my password</h3><div class="row gap wrap"><input type="password" id="ft-old" placeholder="Current password"><input type="password" id="ft-new" placeholder="New password (8+ characters)"><button class="btn" id="ft-chg">Update</button></div><div id="ft-msg"></div>
-    <button class="btn warn mt" id="ft-out">Log out</button></div>
-  ${isAdmin() ? `<p class="muted">Faculty accounts are managed in <a href="#/admin/faculty">Manage faculty</a>.</p>` : ""}`;
-  $("#ft-chg").onclick = async () => { const r = await Api.call("changePassword", { oldPassword: $("#ft-old").value, newPassword: $("#ft-new").value }); $("#ft-msg").innerHTML = `<div class="fb ${r.ok ? "good" : "bad"}">${r.ok ? "Password updated ✔" : esc(r.error)}</div>`; if (r.ok) setMustChange(false); };
+  main().innerHTML = `<h1>👤 My account</h1>
+  <div class="card"><p><b>${esc(SESSION.profile.name)}</b><br><span class="muted">${esc(SESSION.profile.email || SESSION.profile.username)} · ${isAdmin() ? "Admin" : "Faculty"}</span></p>
+    <p class="small muted">You sign in with your Newton School Google account, so there's no SQL Quest password to remember or reset.${isAdmin() ? " Faculty and admin accounts are managed in Manage faculty." : " To change your name or role, ask an admin."}</p>
+    <button class="btn warn mt" id="ft-out">Sign out</button></div>`;
   $("#ft-out").onclick = () => logout();
 }
-function setMustChange(v) { if (!SESSION) return; SESSION.mustChange = v; try { localStorage.setItem(SESSION_KEY, JSON.stringify(SESSION)); } catch (e) { } }
-let TEMP_PW = "";
-function forcePasswordModal(oldPw) {
-  oldPw = oldPw || TEMP_PW;
-  openModal(`<h2>🔐 Set your own password</h2><p class="muted">You logged in with a temporary password. Choose a new one that only you know (8 or more characters).</p>
-    ${oldPw ? "" : `<label>Current (temporary) password<input type="password" id="mp-old"></label>`}
-    <label>New password<input type="password" id="mp-new" autocomplete="new-password"></label><label>Type it again<input type="password" id="mp-new2" autocomplete="new-password"></label>
-    <div class="err" id="mp-err"></div><div class="row gap"><button class="btn primary" id="mp-go">Save password</button><button class="btn" id="mp-out">Log out</button></div>`, true);
-  $("#mp-out").onclick = () => { $("#modal").dataset.locked = ""; closeModal(); logout(); };
-  $("#mp-go").onclick = async () => {
-    const n = $("#mp-new").value;
-    if (n !== $("#mp-new2").value) { $("#mp-err").textContent = "The two passwords don't match"; return; }
-    const r = await Api.call("changePassword", { oldPassword: oldPw || $("#mp-old").value, newPassword: n });
-    if (!r.ok) { $("#mp-err").textContent = r.error; return; }
-    TEMP_PW = ""; setMustChange(false); $("#modal").dataset.locked = ""; closeModal(); toast("Password saved ✔", "good");
-  };
-}
-function tempPassword() { const c = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789", a = new Uint32Array(10); crypto.getRandomValues(a); return "SQ-" + Array.from(a, x => c[x % c.length]).join("") + "!"; }
 
 // ---------- admin panel ----------
 function adminTabs(on) {
-  const t = [["", "🛡️ Home"], ["students", "🎓 Students"], ["faculty", "👩‍🏫 Faculty"], ["log", "🧾 Activity log"]];
+  const t = [["", "🛡️ Home"], ["signups", "📝 Sign-up requests"], ["students", "🎓 Students"], ["faculty", "👩‍🏫 Faculty"], ["log", "🧾 Activity log"]];
   return `<div class="row gap wrap mb">${t.map(([k, l]) => `<a class="tab ${k === on ? "on" : ""}" href="#/admin${k ? "/" + k : ""}">${l}</a>`).join("")}</div>`;
 }
 async function viewAdminHome() {
   main().innerHTML = `<h1>🛡️ Admin panel</h1>${adminTabs("")}<div id="ah">Loading…</div>`;
   const j = await Api.call("adminSummary"); if (!j.ok) { $("#ah").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
-  const st = j.students, fa = j.faculty, sb = j.subs, chk = (good, txt, fix) => `<li>${good ? "✅" : "⚠️"} ${txt}${good || !fix ? "" : ` <span class="small muted">${fix}</span>`}</li>`;
+  const st = j.students, fa = j.faculty, sb = j.subs, sg = j.signups || { pending: 0 }, chk = (good, txt, fix) => `<li>${good ? "✅" : "⚠️"} ${txt}${good || !fix ? "" : ` <span class="small muted">${fix}</span>`}</li>`;
   $("#ah").innerHTML = `<div class="stats4">
-    <a class="card" href="#/admin/students"><b>${st.total}</b><span>students on roster</span></a><div class="card"><b>${st.loggedIn}</b><span>have logged in</span></div>
+    <a class="card${sg.pending ? " hot" : ""}" href="#/admin/signups"><b>${sg.pending}</b><span>sign-up requests waiting</span></a>
+    <a class="card" href="#/admin/students"><b>${st.total}</b><span>students approved</span></a><div class="card"><b>${st.loggedIn}</b><span>have signed in</span></div>
     <div class="card"><b>${st.week}</b><span>active in last 7 days</span></div><a class="card" href="#/admin/faculty"><b>${fa.total}</b><span>faculty & admin accounts</span></a>
     <a class="card" href="#/f/review"><b>${sb.toReview + sb.pending + sb.errors}</b><span>scenario answers to review</span></a></div>
-  <div class="grid2"><div class="card"><h3>Quick actions</h3><div class="row gap wrap"><a class="btn primary" href="#/admin/students?add=1">➕ Add students</a><a class="btn primary" href="#/admin/faculty?add=1">➕ Add faculty</a>
+  <div class="grid2"><div class="card"><h3>Quick actions</h3><div class="row gap wrap"><a class="btn primary" href="#/admin/signups">📝 Review sign-ups${sg.pending ? " (" + sg.pending + ")" : ""}</a><a class="btn" href="#/admin/students?add=1">➕ Pre-approve students</a><a class="btn" href="#/admin/faculty?add=1">➕ Add faculty</a>
     <a class="btn" href="#/f/overview">📋 Student progress</a><a class="btn" href="#/admin/log">🧾 Activity log</a></div>
     <p class="small muted mt">Batches: ${st.batches.length ? st.batches.map(b => `<span class="chip">${esc(b)}</span>`).join(" ") : "none yet"}</p></div>
   <div class="card"><h3>System check</h3><ul class="plain">
@@ -1108,35 +1083,85 @@ async function viewAdminHome() {
     ${chk(j.trigger, "Automatic re-marking every 5 minutes " + (j.trigger ? "is on" : "is off"), "Run the setup function once in Apps Script.")}
     ${chk(!sb.errors, sb.errors ? sb.errors + " answers failed AI marking" : "No AI marking errors", "Open Review answers and press Re-mark, or mark them yourself.")}
     ${chk(!sb.pending, sb.pending ? sb.pending + " answers waiting for AI marking" : "No answers waiting for AI", "They are retried every 5 minutes.")}
-    ${chk(!fa.mustChange, fa.mustChange ? fa.mustChange + " account(s) still on a temporary password" : "Everyone has set their own password")}
-    ${chk(!st.demo, st.demo ? st.demo + " demo students are still in the sheet" : "No demo data", "When testing is done, run clearDemo in Apps Script.")}
+    ${chk(true, "Sign-in is limited to verified @" + esc(j.domain || NEWTON_DOMAIN) + " Google accounts")}
+    ${chk(!sg.pending, sg.pending ? sg.pending + " sign-up request(s) waiting for approval" : "No sign-up requests waiting", "Open Sign-up requests to approve or reject them.")}
     ${chk(st.disabled === 0, st.disabled ? st.disabled + " student accounts are disabled" : "No disabled students")}
-  </ul><p class="small muted">Backend version ${esc(j.version)}. Reminder: keep the Google Sheet's sharing set to Restricted once real students are added.</p></div></div>`;
+  </ul><p class="small muted">Server version ${esc(j.version)}. Keep the Google Sheet shared with no one but the owner: it holds everyone's names, emails and progress.</p></div></div>`;
 }
-let ADM = { rows: null, sel: {} };
+async function viewAdminSignups(params) {
+  const filt = params.get("status") || "pending";
+  main().innerHTML = `<h1>📝 Sign-up requests</h1>${adminTabs("signups")}
+  <p class="muted">Everyone who signs in with a verified @${NEWTON_DOMAIN} Google account for the first time lands here. Nobody gets in until you approve them as a student (with a batch), faculty or admin.</p>
+  <div class="row gap wrap mb">${[["pending", "Waiting"], ["approved", "Approved"], ["rejected", "Rejected"], ["all", "All"]].map(([v, t]) => `<a class="tab ${v === filt ? "on" : ""}" href="#/admin/signups?status=${v}">${t}</a>`).join("")}</div>
+  <div class="card"><div class="bulkbar row gap wrap" id="sg-bulk"></div><div id="sg-list">Loading…</div></div>`;
+  let rows = [], sel = {};
+  const load = async () => { const j = await Api.call("signupList"); if (!j.ok) { $("#sg-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return false; } rows = j.rows; return true; };
+  const shown = () => rows.filter(r => filt === "all" || r.status === filt);
+  const decide = async (emails, decision, batch) => {
+    const r = decision === "remove" ? await Api.call("signupRemove", { emails }) : await Api.call("signupDecide", { emails, decision, batch: batch || "" });
+    const word = { student: "approved as student", faculty: "approved as faculty", admin: "approved as admin", reject: "rejected", remove: "removed" }[decision];
+    toast(r.ok ? r.count + " request(s) " + word + " ✔" : esc(r.error), r.ok ? "good" : "bad");
+    if (r.ok) { sel = {}; FAC.rows = null; if (await load()) draw(); }
+  };
+  const ask = (emails, decision) => {
+    const who = emails.length === 1 ? (rows.find(r => r.email === emails[0]) || {}).name || emails[0] : emails.length + " people";
+    if (decision === "student") {
+      openModal(`<h2>Approve ${esc(who)} as student</h2><label>Batch (optional)<input id="ap-batch" placeholder="e.g. 2027-A" value="${esc(ADM.lastBatch || "")}" maxlength="30"></label>
+        <p class="small muted">They can sign in straight away. You can change the batch later in Manage students.</p><div class="row gap"><button class="btn primary" id="ap-go">Approve</button><button class="btn" id="ap-x">Cancel</button></div>`);
+      $("#ap-x").onclick = closeModal;
+      $("#ap-go").onclick = () => { ADM.lastBatch = $("#ap-batch").value.trim(); closeModal(); decide(emails, "student", ADM.lastBatch); };
+    } else if (decision === "admin" || decision === "remove") {
+      openModal(`<h2>${decision === "admin" ? "Make " + esc(who) + " an admin?" : "Remove the request from " + esc(who) + "?"}</h2><p>${decision === "admin" ? "Admins can approve sign-ups and add, change or delete any student or faculty account." : "The request disappears from this list. If they sign in again, a new request appears."}</p>
+        <div class="row gap"><button class="btn ${decision === "admin" ? "primary" : "warn"}" id="ap-go">${decision === "admin" ? "Yes, make admin" : "Remove"}</button><button class="btn" id="ap-x">Cancel</button></div>`);
+      $("#ap-x").onclick = closeModal; $("#ap-go").onclick = () => { closeModal(); decide(emails, decision); };
+    } else decide(emails, decision);
+  };
+  const acts = r => r.status === "approved" ? `<span class="small muted">Approved as ${esc(r.decision || "")}${r.decidedBy ? " by " + esc(r.decidedBy) : ""}</span>`
+    : `<button class="btn small primary" data-d="student" data-e="${esc(r.email)}">Student</button> <button class="btn small" data-d="faculty" data-e="${esc(r.email)}">Faculty</button> <button class="btn small" data-d="admin" data-e="${esc(r.email)}">Admin</button> ${r.status === "pending" ? `<button class="btn small warn" data-d="reject" data-e="${esc(r.email)}">Reject</button>` : `<button class="btn small" data-d="remove" data-e="${esc(r.email)}">Remove</button>`}`;
+  const bulk = () => {
+    const n = Object.keys(sel).length;
+    $("#sg-bulk").innerHTML = n ? `<b>${n} selected:</b><button class="btn small primary" data-b="student">Approve as students</button><button class="btn small" data-b="faculty">Approve as faculty</button><button class="btn small warn" data-b="reject">Reject</button><button class="btn small" data-b="remove">Remove requests</button><button class="linkbtn small" id="sg-clear">Clear selection</button>`
+      : `<span class="small muted">Tick several requests to approve or reject them in one go.</span>`;
+    if (!n) return;
+    $("#sg-clear").onclick = () => { sel = {}; draw(); };
+    $("#sg-bulk").querySelectorAll("[data-b]").forEach(b => b.onclick = () => ask(Object.keys(sel), b.dataset.b));
+  };
+  const draw = () => {
+    const list = shown(), selectable = list.filter(r => r.status !== "approved"), allOn = selectable.length && selectable.every(r => sel[r.email]);
+    $("#sg-list").innerHTML = list.length ? `<div class="tablewrap"><table><thead><tr><th><input type="checkbox" id="sg-all" ${allOn ? "checked" : ""} ${selectable.length ? "" : "disabled"} title="Select all"></th><th>Name</th><th>Email</th><th>Asked</th><th>Status</th><th></th></tr></thead><tbody>
+      ${list.map(r => `<tr><td>${r.status === "approved" ? "" : `<input type="checkbox" data-sel="${esc(r.email)}" ${sel[r.email] ? "checked" : ""}>`}</td><td><b>${esc(r.name)}</b></td><td>${esc(r.email)}</td><td class="small">${ago(r.requested)}${r.lastTry && r.status !== "approved" ? `<br><span class="muted">tried again ${ago(r.lastTry)}</span>` : ""}</td>
+        <td>${r.status === "pending" ? `<span class="chip hot">waiting</span>` : r.status === "rejected" ? `<span class="chip">rejected</span>` : "approved"}</td><td class="nowrap">${acts(r)}</td></tr>`).join("")}</tbody></table></div>`
+      : `<p class="muted">${filt === "pending" ? "No one is waiting. 🎉 New requests appear here as soon as someone signs in for the first time." : "Nothing here."}</p>`;
+    if ($("#sg-all")) $("#sg-all").onchange = e => { selectable.forEach(r => { if (e.target.checked) sel[r.email] = 1; else delete sel[r.email]; }); draw(); };
+    $("#sg-list").querySelectorAll("[data-sel]").forEach(c => c.onchange = () => { if (c.checked) sel[c.dataset.sel] = 1; else delete sel[c.dataset.sel]; bulk(); });
+    $("#sg-list").querySelectorAll("[data-d]").forEach(b => b.onclick = () => ask([b.dataset.e], b.dataset.d));
+    bulk();
+  };
+  if (await load()) draw();
+}
+let ADM = { rows: null, sel: {}, lastBatch: "" };
 async function viewAdminStudents(params) {
   main().innerHTML = `<h1>🎓 Manage students</h1>${adminTabs("students")}
-  <details class="card" id="as-addbox" ${params.get("add") ? "open" : ""}><summary><b>➕ Add or update students</b></summary>
-    <p class="small muted">Paste one student per line: <code>roll, name, batch</code> (you can copy 3 columns straight from Excel or Google Sheets). Existing roll numbers get their name and batch updated; PIN and progress are kept.</p>
-    <textarea id="as-in" rows="6" placeholder="NST2027001, Riya Desai, 2027-A&#10;NST2027002, Arjun Mehta, 2027-A"></textarea><button class="btn primary mt" id="as-add">Add to roster</button><div id="as-msg"></div></details>
-  <div class="card"><div class="filters"><select id="as-batch"><option value="">All batches</option></select><select id="as-st"><option value="">All statuses</option><option value="active">Active</option><option value="disabled">Disabled</option><option value="nopin">Never logged in</option></select>
-    <input type="search" id="as-s" placeholder="Search name or roll" value="${esc(params.get("find") || "")}"><label class="small row gap"><input type="checkbox" id="as-showpin"> Show PINs</label><button class="btn" id="as-csv">⬇ Export CSV</button></div>
+  <details class="card" id="as-addbox" ${params.get("add") ? "open" : ""}><summary><b>➕ Pre-approve students</b></summary>
+    <p class="small muted">Paste one student per line: <code>email, name, batch, roll no</code> (roll no is optional; you can copy the columns straight from Excel or Google Sheets). Only @${NEWTON_DOMAIN} emails are accepted. Pre-approved students skip the waiting step and get in the first time they sign in with Google. Existing students get their name, batch and roll no updated; progress is kept.</p>
+    <textarea id="as-in" rows="6" placeholder="riya.desai@${NEWTON_DOMAIN}, Riya Desai, 2027-A, NST2027001&#10;arjun.mehta@${NEWTON_DOMAIN}, Arjun Mehta, 2027-A"></textarea><button class="btn primary mt" id="as-add">Pre-approve</button><div id="as-msg"></div></details>
+  <div class="card"><div class="filters"><select id="as-batch"><option value="">All batches</option></select><select id="as-st"><option value="">All statuses</option><option value="active">Active</option><option value="disabled">Disabled</option><option value="nopin">Never signed in</option></select>
+    <input type="search" id="as-s" placeholder="Search name, email or roll no" value="${esc(params.get("find") || "")}"><button class="btn" id="as-csv">⬇ Export CSV</button></div>
     <div class="bulkbar row gap wrap" id="as-bulk"></div><div id="as-list">Loading…</div></div>`;
   ADM.sel = {};
   const load = async () => { const j = await Api.call("adminStudents"); if (!j.ok) { $("#as-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return false; } ADM.rows = j.rows; FAC.rows = null; return true; };
   const filtered = () => { const b = $("#as-batch").value, st = $("#as-st").value, q = $("#as-s").value.toLowerCase();
-    return ADM.rows.filter(r => (!b || r.batch === b) && (!st || (st === "nopin" ? !r.activated : r.status === st)) && (!q || (r.name + " " + r.roll).toLowerCase().includes(q))); };
+    return ADM.rows.filter(r => (!b || r.batch === b) && (!st || (st === "nopin" ? !r.activated : r.status === st)) && (!q || (r.name + " " + r.roll + " " + (r.rollNo || "")).toLowerCase().includes(q))); };
   const bulk = () => {
     const n = Object.keys(ADM.sel).length;
-    $("#as-bulk").innerHTML = n ? `<b>${n} selected:</b><button class="btn small" data-op="enable">Enable</button><button class="btn small" data-op="disable">Disable</button><button class="btn small" data-op="resetPin">Reset PIN</button>
-      <input id="as-nb" placeholder="New batch" class="small" style="max-width:130px"><button class="btn small" data-op="batch">Move to batch</button><button class="btn small warn" data-op="delete">Delete</button><button class="linkbtn small" id="as-clear">Clear selection</button>` : `<span class="small muted">Tick students to enable, disable, reset PINs, move batch or delete in one go.</span>`;
+    $("#as-bulk").innerHTML = n ? `<b>${n} selected:</b><button class="btn small" data-op="enable">Enable</button><button class="btn small" data-op="disable">Disable</button>
+      <input id="as-nb" placeholder="New batch" class="small" style="max-width:130px"><button class="btn small" data-op="batch">Move to batch</button><button class="btn small warn" data-op="delete">Delete</button><button class="linkbtn small" id="as-clear">Clear selection</button>` : `<span class="small muted">Tick students to enable, disable, move batch or delete in one go.</span>`;
     if (!n) return;
     $("#as-clear").onclick = () => { ADM.sel = {}; draw(); };
     $("#as-bulk").querySelectorAll("[data-op]").forEach(b => b.onclick = () => runBulk(b.dataset.op, Object.keys(ADM.sel)));
   };
   const runBulk = async (op, rolls) => {
-    if (op === "delete" && !(await confirmDelete(rolls.length + " student" + (rolls.length > 1 ? "s" : ""), "Their progress, scenario answers and login are removed for good. Their activity log stays."))) return;
-    if (op === "resetPin" && !confirm2("Reset PIN for " + rolls.length + " student(s)? They choose a new PIN at their next login.")) return;
+    if (op === "delete" && !(await confirmDelete(rolls.length + " student" + (rolls.length > 1 ? "s" : ""), "Their progress, scenario answers and access are removed for good. If they sign in again, they land in Sign-up requests. Their activity log stays."))) return;
     const r = await Api.call("studentsBulk", { rolls, op, batch: ($("#as-nb") || {}).value });
     toast(r.ok ? "Done for " + r.count + " student(s) ✔" : esc(r.error), r.ok ? "good" : "bad");
     if (r.ok) { ADM.sel = {}; if (await load()) draw(); }
@@ -1145,44 +1170,34 @@ async function viewAdminStudents(params) {
     const batches = Array.from(new Set(ADM.rows.map(r => r.batch))).filter(Boolean).sort(), cur = $("#as-batch").value;
     $("#as-batch").innerHTML = `<option value="">All batches</option>` + batches.map(b => `<option ${b === cur ? "selected" : ""}>${esc(b)}</option>`).join("");
     const list = filtered(), allOn = list.length && list.every(r => ADM.sel[r.roll]);
-    $("#as-list").innerHTML = `<p class="small muted">${ADM.rows.length} students · showing ${list.length}</p><div class="tablewrap"><table><thead><tr><th><input type="checkbox" id="as-all" ${allOn ? "checked" : ""} title="Select all shown"></th><th>Roll</th><th>Name</th><th>Batch</th><th>Status</th><th>PIN</th><th>XP</th><th>Last active</th><th></th></tr></thead><tbody>
-    ${list.map(r => `<tr><td><input type="checkbox" data-sel="${esc(r.roll)}" ${ADM.sel[r.roll] ? "checked" : ""}></td><td>${esc(r.roll)}</td><td><b>${esc(r.name)}</b></td><td>${esc(r.batch)}</td>
-      <td>${r.status === "disabled" ? `<span class="chip">disabled</span>` : "active"}</td><td class="nowrap">${!r.activated ? `<span class="muted small">not set</span>` : r.pin ? `<code class="pin">${$("#as-showpin").checked ? esc(r.pin) : "••••"}</code>` : `<span class="muted small" title="Set before PINs were saved. Use Set PIN to choose a new one.">hidden</span>`}</td><td>${r.xp}</td><td>${ago(r.lastActive)}</td>
-      <td class="nowrap"><button class="btn small primary" data-view="${esc(r.roll)}">👁 View</button> <button class="btn small" data-setpin="${esc(r.roll)}">Set PIN</button> <button class="btn small" data-edit="${esc(r.roll)}">Edit</button> <button class="btn small" data-tog="${esc(r.roll)}">${r.status === "disabled" ? "Enable" : "Disable"}</button> <button class="btn small" data-pin="${esc(r.roll)}">Reset PIN</button> <button class="btn small warn" data-del="${esc(r.roll)}">Delete</button></td></tr>`).join("")}</tbody></table></div>`;
+    $("#as-list").innerHTML = `<p class="small muted">${ADM.rows.length} students · showing ${list.length}</p><div class="tablewrap"><table><thead><tr><th><input type="checkbox" id="as-all" ${allOn ? "checked" : ""} title="Select all shown"></th><th>Name</th><th>Email</th><th>Roll no</th><th>Batch</th><th>Status</th><th>XP</th><th>Last active</th><th></th></tr></thead><tbody>
+    ${list.map(r => `<tr><td><input type="checkbox" data-sel="${esc(r.roll)}" ${ADM.sel[r.roll] ? "checked" : ""}></td><td><b>${esc(r.name)}</b></td><td class="small">${esc(r.roll)}</td><td>${esc(r.rollNo || "")}</td><td>${esc(r.batch)}</td>
+      <td>${r.status === "disabled" ? `<span class="chip">disabled</span>` : r.activated ? "active" : `<span class="muted small">not signed in yet</span>`}</td><td>${r.xp}</td><td>${ago(r.lastActive)}</td>
+      <td class="nowrap"><button class="btn small primary" data-view="${esc(r.roll)}">👁 View</button> <button class="btn small" data-edit="${esc(r.roll)}">Edit</button> <button class="btn small" data-tog="${esc(r.roll)}">${r.status === "disabled" ? "Enable" : "Disable"}</button> <button class="btn small warn" data-del="${esc(r.roll)}">Delete</button></td></tr>`).join("")}</tbody></table></div>`;
     $("#as-all").onchange = e => { list.forEach(r => { if (e.target.checked) ADM.sel[r.roll] = 1; else delete ADM.sel[r.roll]; }); draw(); };
     $("#as-list").querySelectorAll("[data-sel]").forEach(c => c.onchange = () => { if (c.checked) ADM.sel[c.dataset.sel] = 1; else delete ADM.sel[c.dataset.sel]; bulk(); });
     $("#as-list").querySelectorAll("[data-tog]").forEach(b => b.onclick = () => { const r = ADM.rows.find(x => x.roll === b.dataset.tog); runBulk(r.status === "disabled" ? "enable" : "disable", [r.roll]); });
-    $("#as-list").querySelectorAll("[data-pin]").forEach(b => b.onclick = () => runBulk("resetPin", [b.dataset.pin]));
     $("#as-list").querySelectorAll("[data-view]").forEach(b => b.onclick = () => startView(b.dataset.view));
-    $("#as-list").querySelectorAll("[data-setpin]").forEach(b => b.onclick = () => {
-      const r = ADM.rows.find(x => x.roll === b.dataset.setpin), gen = String(1000 + Math.floor(Math.random() * 9000));
-      openModal(`<h2>Set PIN: ${esc(r.name)}</h2><p class="muted">Roll ${esc(r.roll)}. The student logs in with this PIN from now on (their old PIN stops working). Progress is kept.</p>
-        <label>New PIN (4 to 6 digits)<input id="sp-pin" value="${gen}" inputmode="numeric" maxlength="6"></label><div class="err" id="sp-err"></div>
-        <div class="row gap"><button class="btn primary" id="sp-go">Save PIN</button><button class="btn" id="sp-x">Cancel</button></div>`);
-      $("#sp-x").onclick = closeModal;
-      $("#sp-go").onclick = async () => { const pin = $("#sp-pin").value.trim(); const j = await Api.call("adminSetPin", { roll: r.roll, pin }); if (!j.ok) { $("#sp-err").textContent = j.error; return; } closeModal(); toast("PIN for " + esc(r.roll) + " is now <b>" + esc(pin) + "</b>", "good"); if (await load()) draw(); };
-    });
     $("#as-list").querySelectorAll("[data-del]").forEach(b => b.onclick = () => runBulk("delete", [b.dataset.del]));
     $("#as-list").querySelectorAll("[data-edit]").forEach(b => b.onclick = () => {
       const r = ADM.rows.find(x => x.roll === b.dataset.edit);
-      openModal(`<h2>Edit student</h2><p class="muted">Roll ${esc(r.roll)} (roll numbers can't be changed; delete and re-add instead)</p><label>Name<input id="se-name" value="${esc(r.name)}" maxlength="60"></label><label>Batch<input id="se-batch" value="${esc(r.batch)}" maxlength="30"></label>
+      openModal(`<h2>Edit student</h2><p class="muted">${esc(r.roll)} (the email can't be changed: it's their Google sign-in)</p><label>Name<input id="se-name" value="${esc(r.name)}" maxlength="60"></label><label>Batch<input id="se-batch" value="${esc(r.batch)}" maxlength="30"></label><label>Roll no (optional)<input id="se-rollno" value="${esc(r.rollNo || "")}" maxlength="30"></label>
         <div class="err" id="se-err"></div><div class="row gap"><button class="btn primary" id="se-go">Save</button><button class="btn" id="se-x">Cancel</button></div>`);
       $("#se-x").onclick = closeModal;
-      $("#se-go").onclick = async () => { const j = await Api.call("studentUpdate", { roll: r.roll, name: $("#se-name").value, batch: $("#se-batch").value }); if (!j.ok) { $("#se-err").textContent = j.error; return; } closeModal(); toast("Saved ✔", "good"); if (await load()) draw(); };
+      $("#se-go").onclick = async () => { const j = await Api.call("studentUpdate", { roll: r.roll, name: $("#se-name").value, batch: $("#se-batch").value, rollNo: $("#se-rollno").value }); if (!j.ok) { $("#se-err").textContent = j.error; return; } closeModal(); toast("Saved ✔", "good"); if (await load()) draw(); };
     });
     bulk();
   };
   $("#as-add").onclick = async () => {
-    const rows = $("#as-in").value.split(/\n/).map(l => l.split(/\t|,/).map(x => x.trim())).filter(c => c[0]).map(c => ({ roll: c[0], name: c[1] || "", batch: c[2] || "" }));
+    const rows = $("#as-in").value.split(/\n/).map(l => l.split(/\t|,/).map(x => x.trim())).filter(c => c[0]).map(c => ({ email: c[0], name: c[1] || "", batch: c[2] || "", rollNo: c[3] || "" }));
     const j = await Api.call("rosterAdd", { rows });
-    $("#as-msg").innerHTML = j.ok ? `<div class="fb good">Added ${j.added}, updated ${j.updated}. Students can now log in with their roll number and choose a PIN.</div>` : `<div class="fb bad">${esc(j.error)}</div>`;
+    $("#as-msg").innerHTML = j.ok ? `<div class="fb good">Added ${j.added}, updated ${j.updated}. They can now sign in with their Newton Google account and go straight in.${j.skipped && j.skipped.length ? " Skipped (already faculty/admin): " + esc(j.skipped.join(", ")) : ""}</div>` : `<div class="fb bad">${esc(j.error)}</div>`;
     if (j.ok) { $("#as-in").value = ""; if (await load()) draw(); }
   };
-  ["as-batch", "as-st", "as-showpin"].forEach(id => $("#" + id).onchange = draw); $("#as-s").oninput = draw;
-  $("#as-csv").onclick = () => downloadCSV("sql-quest-roster.csv", [["roll", "name", "batch", "status", "pin", "xp", "solved", "last_active", "created"]].concat(filtered().map(r => [r.roll, r.name, r.batch, r.status, r.activated ? (r.pin || "(set before PINs were saved)") : "(not set)", r.xp, r.solved, r.lastActive, r.created])));
+  ["as-batch", "as-st"].forEach(id => $("#" + id).onchange = draw); $("#as-s").oninput = draw;
+  $("#as-csv").onclick = () => downloadCSV("sql-quest-students.csv", [["email", "name", "roll_no", "batch", "status", "signed_in", "xp", "solved", "last_active", "created"]].concat(filtered().map(r => [r.roll, r.name, r.rollNo || "", r.batch, r.status, r.activated ? "yes" : "no", r.xp, r.solved, r.lastActive, r.created])));
   if (await load()) draw();
 }
-function confirm2(msg) { return window.confirm(msg); }
 function confirmDelete(what, note) {
   return new Promise(res => {
     openModal(`<h2>Delete ${esc(what)}?</h2><p>${esc(note)}</p><p><b>This can't be undone.</b> Type <code>DELETE</code> to confirm.</p><input id="cd-in" autocomplete="off">
@@ -1195,50 +1210,42 @@ function confirmDelete(what, note) {
 async function viewAdminFaculty(params) {
   main().innerHTML = `<h1>👩‍🏫 Manage faculty</h1>${adminTabs("faculty")}
   <details class="card" ${params.get("add") ? "open" : ""}><summary><b>➕ Add a faculty member or admin</b></summary>
-    <div class="row gap wrap mt"><input id="fa-user" placeholder="username (e.g. priya.k)"><input id="fa-name" placeholder="Full name"><input id="fa-pass" placeholder="Temporary password"><button class="btn small" id="fa-gen">Generate</button>
+    <div class="row gap wrap mt"><input id="fa-user" placeholder="name@${NEWTON_DOMAIN}" style="min-width:240px"><input id="fa-name" placeholder="Full name">
     <select id="fa-role"><option value="faculty">Faculty</option><option value="admin">Admin</option></select><button class="btn primary" id="fa-go">Add</button></div>
-    <p class="small muted">They must change the temporary password at first login. <b>Admin</b> = everything faculty can do, plus this admin panel.</p><div id="fa-msg"></div></details>
+    <p class="small muted">No passwords: they sign in with their Newton Google account and go straight in. <b>Admin</b> = everything faculty can do, plus approving sign-ups and managing accounts. People who already asked to join are approved from Sign-up requests.</p><div id="fa-msg"></div></details>
   <div class="card"><div id="af-list">Loading…</div></div>`;
-  $("#fa-gen").onclick = () => $("#fa-pass").value = tempPassword();
   const me = SESSION.profile.username;
   const list = async () => {
     const j = await Api.call("facultyList"); if (!j.ok) { $("#af-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
-    $("#af-list").innerHTML = `<div class="tablewrap"><table><thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Status</th><th>Last login</th><th></th></tr></thead><tbody>
-    ${j.rows.map(r => `<tr><td>${esc(r.username)}${r.username === me ? ` <span class="chip">you</span>` : ""}</td><td>${esc(r.name)}</td><td>${r.role === "admin" ? "🛡️ Admin" : "Faculty"}</td>
-      <td>${r.status === "disabled" ? `<span class="chip">disabled</span>` : "active"}${r.mustChange ? ` <span class="chip">temp password</span>` : ""}</td><td>${r.lastLogin ? new Date(r.lastLogin).toLocaleString() : "never"}</td>
-      <td class="nowrap">${r.username === me ? `<a class="btn small" href="#/f/team">My password</a>` : `<button class="btn small" data-edit="${esc(r.username)}">Edit</button> <button class="btn small" data-pw="${esc(r.username)}">Reset password</button> <button class="btn small" data-tog="${esc(r.username)}">${r.status === "disabled" ? "Enable" : "Disable"}</button> <button class="btn small warn" data-del="${esc(r.username)}">Delete</button>`}</td></tr>`).join("")}</tbody></table></div>`;
+    $("#af-list").innerHTML = `<div class="tablewrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Last sign-in</th><th>Added by</th><th></th></tr></thead><tbody>
+    ${j.rows.map(r => `<tr><td><b>${esc(r.name)}</b>${r.username === me ? ` <span class="chip">you</span>` : ""}</td><td class="small">${esc(r.username)}</td><td>${r.role === "admin" ? "🛡️ Admin" : "Faculty"}</td>
+      <td>${r.status === "disabled" ? `<span class="chip">disabled</span>` : "active"}</td><td class="small">${r.lastLogin ? new Date(r.lastLogin).toLocaleString() : "not yet"}</td><td class="small">${esc(r.addedBy || "")}</td>
+      <td class="nowrap">${r.username === me ? `<a class="btn small" href="#/f/team">My account</a>` : `<button class="btn small" data-edit="${esc(r.username)}">Edit</button> <button class="btn small" data-tog="${esc(r.username)}">${r.status === "disabled" ? "Enable" : "Disable"}</button> <button class="btn small warn" data-del="${esc(r.username)}">Delete</button>`}</td></tr>`).join("")}</tbody></table></div>`;
     const row = u => j.rows.find(r => r.username === u);
     const upd = async (u, patch) => { const r = await Api.call("facultyUpdate", Object.assign({ username: u }, patch)); toast(r.ok ? "Saved ✔" : esc(r.error), r.ok ? "good" : "bad"); if (r.ok) list(); return r; };
     $("#af-list").querySelectorAll("[data-tog]").forEach(b => b.onclick = () => upd(b.dataset.tog, { status: row(b.dataset.tog).status === "disabled" ? "active" : "disabled" }));
-    $("#af-list").querySelectorAll("[data-del]").forEach(b => b.onclick = async () => { if (!(await confirmDelete("the account " + b.dataset.del, "They will no longer be able to log in. Marks they gave stay."))) return; const r = await Api.call("facultyRemove", { username: b.dataset.del }); toast(r.ok ? "Deleted ✔" : esc(r.error), r.ok ? "good" : "bad"); if (r.ok) list(); });
-    $("#af-list").querySelectorAll("[data-pw]").forEach(b => b.onclick = () => {
-      const pw = tempPassword();
-      openModal(`<h2>Reset password: ${esc(b.dataset.pw)}</h2><label>New temporary password<input id="rp-pw" value="${esc(pw)}"></label><p class="small muted">Share it with them privately. They must change it at their next login.</p>
-        <div class="err" id="rp-err"></div><div class="row gap"><button class="btn primary" id="rp-go">Reset</button><button class="btn" id="rp-x">Cancel</button></div>`);
-      $("#rp-x").onclick = closeModal;
-      $("#rp-go").onclick = async () => { const r = await Api.call("facultyResetPassword", { username: b.dataset.pw, password: $("#rp-pw").value }); if (!r.ok) { $("#rp-err").textContent = r.error; return; } closeModal(); toast("Password reset ✔", "good"); list(); };
-    });
+    $("#af-list").querySelectorAll("[data-del]").forEach(b => b.onclick = async () => { if (!(await confirmDelete("the account " + b.dataset.del, "They lose access straight away (if they sign in again they land in Sign-up requests). Marks they gave stay."))) return; const r = await Api.call("facultyRemove", { username: b.dataset.del }); toast(r.ok ? "Deleted ✔" : esc(r.error), r.ok ? "good" : "bad"); if (r.ok) list(); });
     $("#af-list").querySelectorAll("[data-edit]").forEach(b => b.onclick = () => {
       const r = row(b.dataset.edit);
-      openModal(`<h2>Edit ${esc(r.username)}</h2><label>Name<input id="fe-name" value="${esc(r.name)}" maxlength="60"></label><label>Role<select id="fe-role"><option value="faculty" ${r.role === "faculty" ? "selected" : ""}>Faculty</option><option value="admin" ${r.role === "admin" ? "selected" : ""}>Admin</option></select></label>
+      openModal(`<h2>Edit ${esc(r.name)}</h2><p class="muted small">${esc(r.username)}</p><label>Name<input id="fe-name" value="${esc(r.name)}" maxlength="60"></label><label>Role<select id="fe-role"><option value="faculty" ${r.role === "faculty" ? "selected" : ""}>Faculty</option><option value="admin" ${r.role === "admin" ? "selected" : ""}>Admin</option></select></label>
         <div class="err" id="fe-err"></div><div class="row gap"><button class="btn primary" id="fe-go">Save</button><button class="btn" id="fe-x">Cancel</button></div>`);
       $("#fe-x").onclick = closeModal;
       $("#fe-go").onclick = async () => { const x = await Api.call("facultyUpdate", { username: r.username, name: $("#fe-name").value, role: $("#fe-role").value }); if (!x.ok) { $("#fe-err").textContent = x.error; return; } closeModal(); toast("Saved ✔", "good"); list(); };
     });
   };
   $("#fa-go").onclick = async () => {
-    const u = $("#fa-user").value.trim().toLowerCase(), pw = $("#fa-pass").value;
-    const r = await Api.call("facultyAdd", { username: u, name: $("#fa-name").value, password: pw, role: $("#fa-role").value });
-    $("#fa-msg").innerHTML = r.ok ? `<div class="fb good">Added ✔ Share these details privately: username <b>${esc(u)}</b>, temporary password <b>${esc(pw)}</b>, link <b>${esc(location.href.split("#")[0])}</b></div>` : `<div class="fb bad">${esc(r.error)}</div>`;
-    if (r.ok) { ["fa-user", "fa-name", "fa-pass"].forEach(id => $("#" + id).value = ""); list(); }
+    const u = $("#fa-user").value.trim().toLowerCase();
+    const r = await Api.call("facultyAdd", { email: u, name: $("#fa-name").value, role: $("#fa-role").value });
+    $("#fa-msg").innerHTML = r.ok ? `<div class="fb good">Added ✔ Tell them to open <b>${esc(location.href.split("#")[0])}</b> and sign in with ${esc(u)}.</div>` : `<div class="fb bad">${esc(r.error)}</div>`;
+    if (r.ok) { ["fa-user", "fa-name"].forEach(id => $("#" + id).value = ""); list(); }
   };
   list();
 }
 async function viewAdminLog(params) {
-  main().innerHTML = `<h1>🧾 Activity log</h1>${adminTabs("log")}<div class="card"><div class="filters"><select id="al-t"><option value="">All activity</option><option value="admin">Admin actions</option><option value="pin_reset">PIN resets</option><option value="other">Student activity</option></select><input type="search" id="al-s" placeholder="Search who or what"></div><div id="al-list">Loading…</div></div>`;
+  main().innerHTML = `<h1>🧾 Activity log</h1>${adminTabs("log")}<div class="card"><div class="filters"><select id="al-t"><option value="">All activity</option><option value="admin">Admin actions</option><option value="signup">Sign-up requests</option><option value="login">Staff sign-ins</option><option value="other">Student activity</option></select><input type="search" id="al-s" placeholder="Search who or what"></div><div id="al-list">Loading…</div></div>`;
   const j = await Api.call("adminLog"); if (!j.ok) { $("#al-list").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
   const draw = () => { const t = $("#al-t").value, q = $("#al-s").value.toLowerCase();
-    const rows = j.rows.filter(r => (!t || (t === "other" ? r.type !== "admin" && r.type !== "pin_reset" : r.type === t)) && (!q || (r.who + " " + r.detail).toLowerCase().includes(q)));
+    const rows = j.rows.filter(r => (!t || (t === "other" ? ["admin", "signup", "login"].indexOf(r.type) < 0 : r.type === t)) && (!q || (r.who + " " + r.detail).toLowerCase().includes(q)));
     $("#al-list").innerHTML = rows.length ? `<p class="small muted">Latest ${j.rows.length} entries</p><div class="tablewrap"><table><thead><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead><tbody>${rows.map(r => `<tr><td class="nowrap small">${r.ts ? new Date(r.ts).toLocaleString() : ""}</td><td>${esc(r.who)}</td><td>${esc(r.type)}</td><td class="small">${esc(r.detail)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">Nothing here yet.</p>`; };
   $("#al-t").onchange = draw; $("#al-s").oninput = draw; draw();
 }
@@ -1651,9 +1658,10 @@ function route() {
   window.scrollTo(0, 0);
   if (!$("#modal").dataset.locked) closeModal();
   if (parts[0] === "welcome") { renderHeader(); return viewWelcome(); }
-  if (needLogin()) { renderHeader(); return parts[0] === "login" ? viewLogin(parts[1] === "faculty" ? "f" : "s") : viewWelcome(); }
+  if (parts[0] === "pending") { renderHeader(); return viewPending(); }
+  if (needLogin()) { renderHeader(); return parts[0] === "login" ? viewLogin() : viewWelcome(); }   // locked: nothing else without a Newton sign-in
   if (parts[0] === "login") {
-    if (!Api.enabled() && parts[1] === "faculty") { renderHeader(); return viewFacultyOff(); }
+    if (!Api.enabled()) { renderHeader(); return viewFacultyOff(); }
     location.hash = isAdmin() ? "#/admin" : isFaculty() ? "#/f/overview" : "#/home"; return;
   }
   if (!Api.enabled() && !(S.profile && S.profile.name)) { renderHeader(); return viewWelcome(); }
@@ -1661,10 +1669,10 @@ function route() {
   if (VIEW && (parts[0] === "f" || parts[0] === "admin" || !isAdmin())) endView(false);
   if (parts[0] === "f" && !isFaculty()) { location.hash = "#/home"; return; }
   if (parts[0] === "admin" && !isAdmin()) { location.hash = isFaculty() ? "#/f/overview" : "#/home"; return; }
-  if (isFaculty() && SESSION.mustChange && !$("#modal").classList.contains("open")) setTimeout(() => forcePasswordModal(), 50);
   if (isFaculty() && !VIEW && (!parts[0] || parts[0] === "home")) { location.hash = isAdmin() ? "#/admin" : "#/f/overview"; return; }
   if (parts[0] === "admin") {
-    if (parts[1] === "students") viewAdminStudents(params);
+    if (parts[1] === "signups") viewAdminSignups(params);
+    else if (parts[1] === "students") viewAdminStudents(params);
     else if (parts[1] === "faculty") viewAdminFaculty(params);
     else if (parts[1] === "log") viewAdminLog(params);
     else viewAdminHome();
@@ -1674,7 +1682,6 @@ function route() {
     if (v === "student") viewFacStudent(decodeURIComponent(parts[2] || ""));
     else if (v === "questions") viewFacQuestions();
     else if (v === "review") viewFacReview(params);
-    else if (v === "roster") viewFacRoster();
     else if (v === "mcq") viewFacMCQ(params);
     else if (v === "team") viewFacTeam();
     else viewFacOverview(params);
@@ -1704,7 +1711,7 @@ Engine.ready().then(r => {
 });
 if (SESSION) {
   // refresh progress from the server on every visit (another device may have added progress)
-  Api.call("me").then(j => { if (j.ok && j.role === "student") { S = mergeState(S, j.state); S.profile = j.profile; save(); afterLogin().then(() => { checkBadges(); save(); route(); LB.push(); }); } else if (j.ok) { SESSION.role = j.role; SESSION.profile = j.profile; setMustChange(!!j.mustChange); afterLogin(); route(); } });
+  Api.call("me").then(j => { if (j.ok && j.role === "student") { S = mergeState(S, j.state); S.profile = j.profile; save(); afterLogin().then(() => { checkBadges(); save(); route(); LB.push(); }); } else if (j.ok) { SESSION.role = j.role; SESSION.profile = j.profile; try { localStorage.setItem(SESSION_KEY, JSON.stringify(SESSION)); } catch (e) { } afterLogin(); route(); } });
 }
 if (!SESSION) { checkBadges(); save(); }
 window.__SQLQ = { S: () => S, Engine, QS, compare, expected, decode, session: () => SESSION };

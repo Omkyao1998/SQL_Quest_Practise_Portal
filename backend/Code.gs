@@ -1,30 +1,39 @@
 /**
  * SQL Quest backend: Google Apps Script + Google Sheet.
- * Handles student/faculty logins, progress sync, leaderboard, scenario-answer grading (Gemini) and faculty tools.
+ * Newton School only: everyone signs in with Google, and only verified @newtonschool.co accounts get through.
+ * First sign-in = a "pending" row in the Signups tab; an admin approves it as student, faculty or admin.
+ * Also: progress sync, leaderboard, scenario-answer grading (Gemini) and faculty/admin tools.
  *
- * ONE-TIME SETUP (see docs/BACKEND_SETUP.md for screenshots-level steps):
+ * ONE-TIME SETUP (see docs/BACKEND_SETUP.md):
  *  1. Create a Google Sheet → Extensions → Apps Script → paste this file.
- *  2. Edit SETUP_ADMIN below (your faculty username + a temporary password). Skipped if the Faculty tab already has an admin.
+ *  2. Check GOOGLE_CLIENT_ID and FIRST_ADMINS below.
  *  3. Run the function `setup` once (Run ▶) and allow permissions.
  *  4. Project Settings → Script properties → add GEMINI_API_KEY (from aistudio.google.com).
  *  5. Deploy → New deployment → Web app → Execute as: Me, Who has access: Anyone → copy the /exec URL.
  */
 
-const SETUP_ADMIN = { username: "omkar", name: "Omkar Gokhale", password: "ChangeMe@123" }; // used only if no admin exists yet; change before running setup()
+const ALLOWED_DOMAIN = "newtonschool.co";      // only Google Workspace accounts of this domain can sign in
+const GOOGLE_CLIENT_ID = "819857027371-fk801fmhmn3s0bhqs472envv37irn656.apps.googleusercontent.com";   // public ID of the "Sign in with Google" client
+const FIRST_ADMINS = ["omkar.gokhale@newtonschool.co"];   // become admin automatically while there is no active admin
 const PORTAL_URL = "https://omkyao1998.github.io/SQL_Quest_Practise_Portal/";            // scenario questions + rubrics are read from here
 const MAX_ATTEMPTS = 3;                       // scenario submissions per question per student
 const TOKEN_DAYS = 14;
-const VERSION = "2.2";
+const VERSION = "3.0";
 
+// Internal field names. In code a student's id is still called "roll"; it holds their @newtonschool.co email.
 const SHEETS = {
-  Students: ["roll", "name", "batch", "pin_hash", "status", "created", "last_active", "xp", "level", "solved", "easy", "medium", "hard",
-    "mcq", "scenario_avg", "scenario_done", "streak", "badges", "oa_best", "hints", "revealed", "exp_read", "state", "qsum", "pin"],
-  Faculty: ["username", "name", "pass_hash", "role", "created", "last_login", "status", "must_change"],
+  Students: ["roll", "name", "batch", "roll_no", "status", "created", "last_active", "xp", "level", "solved", "easy", "medium", "hard",
+    "mcq", "scenario_avg", "scenario_done", "streak", "badges", "oa_best", "hints", "revealed", "exp_read", "state", "qsum"],
+  Faculty: ["username", "name", "role", "status", "created", "last_login", "added_by"],
+  Signups: ["email", "name", "requested", "status", "decided_by", "decided_at", "decision", "last_try"],
   Submissions: ["id", "ts", "roll", "name", "batch", "qid", "area", "attempt", "answer", "status", "ai_score", "ai_feedback",
     "final_score", "faculty_score", "faculty_comment", "graded_by", "graded_at"],
   CustomMCQ: ["id", "bank", "topic", "q", "a", "b", "c", "d", "ans", "explain", "active", "author", "ts"],
   Log: ["ts", "roll", "type", "detail"],
 };
+// Column titles people see in the Sheet (where they differ from the field names).
+const LABELS = { Students: { roll: "email" }, Faculty: { username: "email" }, Submissions: { roll: "student_email" }, Log: { roll: "who" } };
+function header_(name) { return SHEETS[name].map(k => (LABELS[name] || {})[k] || k); }
 
 // ---------------- entry points ----------------
 function doGet(e) {
@@ -46,38 +55,33 @@ function doPost(e) {
 const ACTIONS = {
   ping: () => ({ ok: true, version: VERSION, ai: !!prop_("GEMINI_API_KEY") }),
 
-  // ---- auth ----
-  studentLogin(d) {
-    const roll = normRoll_(d.roll), pin = String(d.pin || "");
-    if (!roll) throw new Error("Enter your roll number");
+  // ---- auth: Google sign-in only ----
+  googleLogin(d) {
+    const g = verifyGoogle_(d.credential), email = g.email;
     return withLock_(() => {
-      const t = table_("Students"), r = t.find("roll", roll);
-      if (!r) throw new Error("This roll number is not on the class roster. Please ask your faculty to add you.");
-      if (r.status === "disabled") throw new Error("Your account is disabled. Please contact your faculty.");
-      let first = false;
-      if (!r.pin_hash) {
-        if (!/^\d{4,6}$/.test(pin)) throw new Error("First login: choose a 4 to 6 digit PIN");
-        t.update(r, { pin_hash: hash_("pin:" + roll + ":" + pin), pin: pinCell_(pin), last_active: new Date() }); first = true; bumpBoard_();
-      } else if (r.pin_hash !== hash_("pin:" + roll + ":" + pin)) {
-        throw new Error("Wrong PIN. Forgot it? Ask your faculty to reset it.");
-      } else t.update(r, { last_active: new Date() });
-      return { ok: true, first, role: "student", token: token_(roll, "student"), profile: { roll, name: r.name, batch: r.batch }, state: readState_(r.state) };
+      const fac = table_("Faculty");
+      if (FIRST_ADMINS.indexOf(email) >= 0 && !fac.all().some(r => r.role === "admin" && r.status !== "disabled") && !fac.find("username", email))
+        fac.append({ username: email, name: g.name, role: "admin", status: "active", created: new Date(), added_by: "FIRST_ADMINS" });   // bootstrap the first admin
+      const f = fac.find("username", email);
+      if (f) {
+        if (f.status === "disabled") throw new Error("Your account is disabled. Please contact the portal admin.");
+        if (FIRST_ADMINS.indexOf(email) >= 0 && f.role !== "admin" && !fac.all().some(r => r.role === "admin" && r.status !== "disabled")) f.role = "admin";
+        fac.update(f, { last_login: new Date(), name: f.name || g.name, role: f.role });
+        const role = f.role === "admin" ? "admin" : "faculty";
+        log_(email, "login", role);
+        return { ok: true, role, token: token_(email, role), profile: { username: email, email, name: f.name || g.name, role } };
+      }
+      const st = table_("Students"), s = st.find("roll", email);
+      if (s) {
+        if (s.status === "disabled") throw new Error("Your account is disabled. Please contact your faculty.");
+        st.update(s, { last_active: new Date(), name: s.name || g.name }); bumpBoard_();
+        return { ok: true, role: "student", token: token_(email, "student"), profile: { roll: email, email, name: s.name || g.name, batch: s.batch, rollNo: s.roll_no }, state: readState_(s.state) };
+      }
+      const su = table_("Signups"); let r = su.find("email", email);
+      if (!r) { r = su.append({ email, name: g.name, requested: new Date(), status: "pending" }); log_(email, "signup", g.name); }
+      else su.update(r, { last_try: new Date(), name: r.name || g.name, status: r.status === "approved" ? "pending" : r.status });   // approved but account later removed: ask again
+      return { ok: true, pending: true, rejected: r.status === "rejected", profile: { email, name: r.name || g.name } };
     });
-  },
-
-  facultyLogin(d) {
-    const u = String(d.username || "").trim().toLowerCase();
-    const pw = String(d.password || "");
-    const t = table_("Faculty"), r = t.find("username", u);
-    if (!r) throw new Error("Wrong username or password");
-    const boot = String(r.pass_hash).indexOf("pub:") === 0 && r.pass_hash === "pub:" + bootHash_("fac:" + u + ":" + pw);
-    if (!boot && r.pass_hash !== hash_("fac:" + u + ":" + pw)) throw new Error("Wrong username or password");
-    if (r.status === "disabled") throw new Error("This account is disabled. Please contact the portal admin.");
-    const patch = { last_login: new Date() };
-    if (boot) { patch.pass_hash = hash_("fac:" + u + ":" + pw); patch.must_change = "yes"; }   // first login with a handed-over password
-    t.update(r, patch);
-    const role = r.role === "admin" ? "admin" : "faculty";
-    return { ok: true, role, mustChange: r.must_change === "yes", token: token_(u, role), profile: { username: u, name: r.name, role } };
   },
 
   me(d) {
@@ -85,29 +89,10 @@ const ACTIONS = {
     if (s.r === "student") {
       const r = table_("Students").find("roll", s.u);
       if (!r || r.status === "disabled") throw new Error("Your account is not active. Please log in again or contact your faculty.");
-      return { ok: true, role: "student", profile: { roll: r.roll, name: r.name, batch: r.batch }, state: readState_(r.state) };
+      return { ok: true, role: "student", profile: { roll: r.roll, email: r.roll, name: r.name, batch: r.batch, rollNo: r.roll_no }, state: readState_(r.state) };
     }
     const f = table_("Faculty").find("username", s.u);
-    return { ok: true, role: s.r, mustChange: f.must_change === "yes", profile: { username: f.username, name: f.name, role: s.r } };
-  },
-
-  changePin(d) {
-    const s = auth_(d.token, "student");
-    if (!/^\d{4,6}$/.test(String(d.newPin || ""))) throw new Error("PIN must be 4 to 6 digits");
-    const t = table_("Students"), r = t.find("roll", s.u);
-    if (r.pin_hash !== hash_("pin:" + s.u + ":" + String(d.oldPin || ""))) throw new Error("Current PIN is wrong");
-    t.update(r, { pin_hash: hash_("pin:" + s.u + ":" + d.newPin), pin: pinCell_(d.newPin) });
-    return { ok: true };
-  },
-
-  changePassword(d) {
-    const s = auth_(d.token, "faculty");
-    if (String(d.newPassword || "").length < 8) throw new Error("Password must be at least 8 characters");
-    const t = table_("Faculty"), r = t.find("username", s.u);
-    if (r.pass_hash !== hash_("fac:" + s.u + ":" + String(d.oldPassword || ""))) throw new Error("Current password is wrong");
-    if (String(d.newPassword) === String(d.oldPassword)) throw new Error("Choose a password different from the current one");
-    t.update(r, { pass_hash: hash_("fac:" + s.u + ":" + d.newPassword), must_change: "" });
-    return { ok: true };
+    return { ok: true, role: s.r, profile: { username: f.username, email: f.username, name: f.name, role: s.r } };
   },
 
   // ---- student progress ----
@@ -131,8 +116,8 @@ const ACTIONS = {
     auth_(d.token);
     const cache = CacheService.getScriptCache(), ck = "board:" + (cache.get("boardgen") || "0") + ":" + String(d.batch || "").toLowerCase().slice(0, 30), hit = cache.get(ck);
     if (hit) return JSON.parse(hit);                   // many students open the dashboard at once; 30 s is fresh enough
-    const rows = table_("Students").all().filter(r => r.pin_hash && r.status !== "disabled" && (!d.batch || String(r.batch).toLowerCase() === String(d.batch).toLowerCase()));
-    const out = rows.map(r => ({ rollTail: String(r.roll).slice(-3), name: r.name, batch: r.batch, xp: +r.xp || 0, level: r.level, solved: +r.solved || 0,
+    const rows = table_("Students").all().filter(r => r.last_active && r.status !== "disabled" && (!d.batch || String(r.batch).toLowerCase() === String(d.batch).toLowerCase()));
+    const out = rows.map(r => ({ rollTail: String(r.roll).split("@")[0].slice(-3), name: r.name, batch: r.batch, xp: +r.xp || 0, level: r.level, solved: +r.solved || 0,
       hard: +r.hard || 0, mcq: +r.mcq || 0, streak: +r.streak || 0, oaBest: +r.oa_best || 0, scenarioAvg: +r.scenario_avg || 0 }));
     out.sort((a, b) => b.xp - a.xp || b.solved - a.solved || String(a.name).localeCompare(String(b.name)));
     const res = { ok: true, rows: out.slice(0, 500) };
@@ -190,7 +175,7 @@ const ACTIONS = {
   // ---- faculty views ----
   overview(d) {
     auth_(d.token, "faculty");
-    const rows = table_("Students").all().map(r => ({ roll: r.roll, name: r.name, batch: r.batch, status: r.status || "active", activated: !!r.pin_hash,
+    const rows = table_("Students").all().map(r => ({ roll: r.roll, name: r.name, batch: r.batch, status: r.status || "active", activated: !!r.last_active, rollNo: r.roll_no,
       lastActive: r.last_active ? new Date(r.last_active).toISOString() : "", xp: +r.xp || 0, level: r.level, solved: +r.solved || 0, easy: +r.easy || 0,
       medium: +r.medium || 0, hard: +r.hard || 0, mcq: +r.mcq || 0, scenarioAvg: +r.scenario_avg || 0, scenarioDone: +r.scenario_done || 0, streak: +r.streak || 0,
       badges: +r.badges || 0, oaBest: +r.oa_best || 0, hints: +r.hints || 0, revealed: +r.revealed || 0, expRead: +r.exp_read || 0, qsum: safeParse_(r.qsum) }));
@@ -199,8 +184,8 @@ const ACTIONS = {
   },
   student(d) {
     auth_(d.token, "faculty");
-    const r = table_("Students").find("roll", normRoll_(d.roll)); if (!r) throw new Error("Student not found");
-    return { ok: true, profile: { roll: r.roll, name: r.name, batch: r.batch, status: r.status }, state: readState_(r.state),
+    const r = table_("Students").find("roll", normId_(d.roll)); if (!r) throw new Error("Student not found");
+    return { ok: true, profile: { roll: r.roll, email: r.roll, name: r.name, batch: r.batch, status: r.status, rollNo: r.roll_no }, state: readState_(r.state),
       submissions: table_("Submissions").all().filter(x => x.roll === r.roll).map(subOut_),
       log: table_("Log").all().filter(x => x.roll === r.roll).slice(-60).map(x => ({ ts: x.ts, type: x.type, detail: x.detail })) };
   },
@@ -227,79 +212,67 @@ const ACTIONS = {
     t.update(r, { status: "pending" }); gradeOne_(d.id);
     return { ok: true, submission: subOut_(table_("Submissions").find("id", d.id)) };
   },
-  rosterAdd(d) {
+  rosterAdd(d) {                     // admin pre-approves students by email; they go straight in at first sign-in
     const a = auth_(d.token, "admin");
-    const rows = (d.rows || []).filter(x => normRoll_(x.roll));
-    if (!rows.length) throw new Error("No valid rows. Use: roll, name, batch");
+    const rows = (d.rows || []).map(x => Object.assign({}, x, { email: normId_(x.email || x.roll) })).filter(x => x.email);
+    if (!rows.length) throw new Error("No valid rows. Use: email, name, batch");
+    const bad = rows.filter(x => !isNewtonEmail_(x.email)).map(x => x.email);
+    if (bad.length) throw new Error("Only @" + ALLOWED_DOMAIN + " emails can be added. Check: " + bad.slice(0, 5).join(", "));
     return withLock_(() => {
-      const t = table_("Students"); let added = 0, updated = 0;
+      const t = table_("Students"), fac = table_("Faculty"), su = table_("Signups"); let added = 0, updated = 0; const skipped = [];
       rows.forEach(x => {
-        const roll = normRoll_(x.roll), cur = t.find("roll", roll);
-        if (cur) { t.update(cur, { name: clean_(x.name || cur.name, 60), batch: clean_(x.batch || cur.batch, 30) }); updated++; }
-        else { t.append({ roll, name: clean_(x.name || roll, 60), batch: clean_(x.batch || "", 30), status: "active", created: new Date() }); added++; }
+        if (fac.find("username", x.email)) { skipped.push(x.email); return; }
+        const cur = t.find("roll", x.email);
+        if (cur) { t.update(cur, { name: clean_(x.name || cur.name, 60), batch: clean_(x.batch || cur.batch, 30), roll_no: clean_(x.rollNo || cur.roll_no, 30) }); updated++; }
+        else { t.append({ roll: x.email, name: clean_(x.name || x.email.split("@")[0], 60), batch: clean_(x.batch || "", 30), roll_no: clean_(x.rollNo || "", 30), status: "active", created: new Date() }); added++; }
+        const p = su.find("email", x.email); if (p && p.status !== "approved") su.update(p, { status: "approved", decision: "student", decided_by: a.u, decided_at: new Date() });
       });
-      bumpBoard_(); log_(a.u, "admin", "roster upload: " + added + " added, " + updated + " updated");
-      return { ok: true, added, updated };
+      bumpBoard_(); log_(a.u, "admin", "students added/pre-approved: " + added + " added, " + updated + " updated" + (skipped.length ? ", skipped (faculty): " + skipped.join(", ") : ""));
+      return { ok: true, added, updated, skipped };
     });
-  },
-  resetPin(d) {
-    const a = auth_(d.token, "faculty");
-    const t = table_("Students"), r = t.find("roll", normRoll_(d.roll)); if (!r) throw new Error("Student not found");
-    t.update(r, { pin_hash: "", pin: "" }); bumpBoard_(); log_(r.roll, "pin_reset", "by " + a.u);
-    return { ok: true };
   },
   setStatus(d) {
     auth_(d.token, "admin");
-    const t = table_("Students"), r = t.find("roll", normRoll_(d.roll)); if (!r) throw new Error("Student not found");
+    const t = table_("Students"), r = t.find("roll", normId_(d.roll)); if (!r) throw new Error("Student not found");
     t.update(r, { status: d.status === "disabled" ? "disabled" : "active" }); bumpBoard_();
     return { ok: true };
   },
   // ---- admin panel ----
   adminSummary(d) {
     auth_(d.token, "admin");
-    const st = table_("Students").all(), fa = table_("Faculty").all(), subs = table_("Submissions").all();
+    const st = table_("Students").all(), fa = table_("Faculty").all(), subs = table_("Submissions").all(), su = table_("Signups").all();
     const week = Date.now() - 7 * 864e5;
     return { ok: true, version: VERSION, ai: !!prop_("GEMINI_API_KEY"), model: prop_("GEMINI_MODEL") || "gemini-2.5-flash",
       trigger: ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === "gradePending"),
       students: { total: st.length, active: st.filter(r => r.status !== "disabled").length, disabled: st.filter(r => r.status === "disabled").length,
-        loggedIn: st.filter(r => r.pin_hash).length, week: st.filter(r => r.last_active && new Date(r.last_active).getTime() > week).length,
-        demo: st.filter(r => String(r.roll).indexOf("DEMO") === 0).length, batches: Array.from(new Set(st.map(r => String(r.batch)).filter(Boolean))).sort() },
-      faculty: { total: fa.length, admins: fa.filter(r => r.role === "admin" && r.status !== "disabled").length, disabled: fa.filter(r => r.status === "disabled").length,
-        mustChange: fa.filter(r => r.must_change === "yes").length },
+        loggedIn: st.filter(r => r.last_active).length, week: st.filter(r => r.last_active && new Date(r.last_active).getTime() > week).length,
+        batches: Array.from(new Set(st.map(r => String(r.batch)).filter(Boolean))).sort() },
+      faculty: { total: fa.length, admins: fa.filter(r => r.role === "admin" && r.status !== "disabled").length, disabled: fa.filter(r => r.status === "disabled").length },
+      signups: { pending: su.filter(r => r.status === "pending").length, rejected: su.filter(r => r.status === "rejected").length },
+      domain: ALLOWED_DOMAIN, clientId: !!GOOGLE_CLIENT_ID,
       subs: { total: subs.length, pending: subs.filter(r => r.status === "pending").length, errors: subs.filter(r => r.status === "ai_error").length,
         toReview: subs.filter(r => r.status === "ai_graded").length } };
   },
   adminStudents(d) {
     auth_(d.token, "admin");
-    return { ok: true, rows: table_("Students").all().map(r => ({ roll: r.roll, name: r.name, batch: r.batch, status: r.status || "active", activated: !!r.pin_hash, pin: r.pin_hash ? String(r.pin || "") : "",
+    return { ok: true, rows: table_("Students").all().map(r => ({ roll: r.roll, name: r.name, batch: r.batch, status: r.status || "active", activated: !!r.last_active, rollNo: r.roll_no,
       created: r.created ? new Date(r.created).toISOString() : "", lastActive: r.last_active ? new Date(r.last_active).toISOString() : "", xp: +r.xp || 0, solved: +r.solved || 0 })) };
   },
   studentUpdate(d) {
     const a = auth_(d.token, "admin");
     return withLock_(() => {
-      const t = table_("Students"), r = t.find("roll", normRoll_(d.roll)); if (!r) throw new Error("Student not found");
+      const t = table_("Students"), r = t.find("roll", normId_(d.roll)); if (!r) throw new Error("Student not found");
       const name = clean_(String(d.name || "").trim(), 60); if (name.length < 2) throw new Error("Name is too short");
-      t.update(r, { name, batch: clean_(String(d.batch || "").trim(), 30) });
+      t.update(r, { name, batch: clean_(String(d.batch || "").trim(), 30), roll_no: clean_(String(d.rollNo || "").trim(), 30) });
       bumpBoard_(); log_(a.u, "admin", "edited student " + r.roll);
-      return { ok: true };
-    });
-  },
-  adminSetPin(d) {
-    const a = auth_(d.token, "admin");
-    const pin = String(d.pin || "").trim();
-    if (!/^\d{4,6}$/.test(pin)) throw new Error("PIN must be 4 to 6 digits");
-    return withLock_(() => {
-      const t = table_("Students"), r = t.find("roll", normRoll_(d.roll)); if (!r) throw new Error("Student not found");
-      t.update(r, { pin_hash: hash_("pin:" + r.roll + ":" + pin), pin: pinCell_(pin) });
-      bumpBoard_(); log_(a.u, "admin", "set PIN for " + r.roll);
       return { ok: true };
     });
   },
   studentsBulk(d) {
     const a = auth_(d.token, "admin");
-    const rolls = (d.rolls || []).map(normRoll_).filter(Boolean), op = d.op;
+    const rolls = (d.rolls || []).map(normId_).filter(Boolean), op = d.op;
     if (!rolls.length) throw new Error("Select at least one student");
-    if (["enable", "disable", "resetPin", "batch", "delete"].indexOf(op) < 0) throw new Error("Unknown action");
+    if (["enable", "disable", "batch", "delete"].indexOf(op) < 0) throw new Error("Unknown action");
     return withLock_(() => {
       const t = table_("Students"), hit = t.all().filter(r => rolls.indexOf(String(r.roll)) >= 0);
       if (op === "delete") {
@@ -311,7 +284,7 @@ const ACTIONS = {
       }
       const batch = clean_(String(d.batch || "").trim(), 30);
       if (op === "batch" && !batch) throw new Error("Type the new batch name");
-      hit.forEach(r => t.update(r, op === "enable" ? { status: "active" } : op === "disable" ? { status: "disabled" } : op === "resetPin" ? { pin_hash: "", pin: "" } : { batch }));
+      hit.forEach(r => t.update(r, op === "enable" ? { status: "active" } : op === "disable" ? { status: "disabled" } : { batch }));
       bumpBoard_(); log_(a.u, "admin", op + " for " + hit.length + " students" + (op === "batch" ? " → " + batch : ""));
       return { ok: true, count: hit.length };
     });
@@ -319,24 +292,18 @@ const ACTIONS = {
   facultyList(d) {
     auth_(d.token, "admin");
     return { ok: true, rows: table_("Faculty").all().map(r => ({ username: r.username, name: r.name, role: r.role === "admin" ? "admin" : "faculty", status: r.status || "active",
-      mustChange: r.must_change === "yes", created: r.created ? new Date(r.created).toISOString() : "", lastLogin: r.last_login ? new Date(r.last_login).toISOString() : "" })) };
+      addedBy: r.added_by, created: r.created ? new Date(r.created).toISOString() : "", lastLogin: r.last_login ? new Date(r.last_login).toISOString() : "" })) };
   },
   facultyAdd(d) {
     const a = auth_(d.token, "admin");
-    const u = String(d.username || "").trim().toLowerCase();
-    if (!/^[a-z0-9._-]{3,30}$/.test(u)) throw new Error("Username: 3-30 letters/numbers/dot/underscore");
-    if (String(d.password || "").length < 8) throw new Error("Password must be at least 8 characters");
-    return withLock_(() => {
-      const t = table_("Faculty"); if (t.find("username", u)) throw new Error("That username already exists");
-      t.append({ username: u, name: clean_(d.name || u, 60), pass_hash: hash_("fac:" + u + ":" + d.password), role: d.role === "admin" ? "admin" : "faculty", created: new Date(), status: "active", must_change: "yes" });
-      log_(a.u, "admin", "added " + (d.role === "admin" ? "admin " : "faculty ") + u);
-      return { ok: true };
-    });
+    const u = normId_(d.email || d.username);
+    if (!isNewtonEmail_(u)) throw new Error("Use their @" + ALLOWED_DOMAIN + " email");
+    return withLock_(() => addStaff_(u, d.name, d.role, a.u));
   },
   facultyUpdate(d) {
     const a = auth_(d.token, "admin");
     return withLock_(() => {
-      const t = table_("Faculty"), r = t.find("username", String(d.username || "").toLowerCase()); if (!r) throw new Error("Account not found");
+      const t = table_("Faculty"), r = t.find("username", normId_(d.username)); if (!r) throw new Error("Account not found");
       const patch = {};
       if (d.name !== undefined) { const n = clean_(String(d.name).trim(), 60); if (n.length < 2) throw new Error("Name is too short"); patch.name = n; }
       if (d.role !== undefined) patch.role = d.role === "admin" ? "admin" : "faculty";
@@ -348,26 +315,45 @@ const ACTIONS = {
       return { ok: true };
     });
   },
-  facultyResetPassword(d) {
-    const a = auth_(d.token, "admin");
-    if (String(d.password || "").length < 8) throw new Error("Password must be at least 8 characters");
-    return withLock_(() => {
-      const t = table_("Faculty"), r = t.find("username", String(d.username || "").toLowerCase()); if (!r) throw new Error("Account not found");
-      t.update(r, { pass_hash: hash_("fac:" + r.username + ":" + d.password), must_change: "yes" });
-      log_(a.u, "admin", "reset password for " + r.username);
-      return { ok: true };
-    });
-  },
   facultyRemove(d) {
     const a = auth_(d.token, "admin");
     return withLock_(() => {
-      const t = table_("Faculty"), u = String(d.username || "").toLowerCase(), r = t.find("username", u); if (!r) throw new Error("Account not found");
+      const t = table_("Faculty"), u = normId_(d.username), r = t.find("username", u); if (!r) throw new Error("Account not found");
       if (u === a.u) throw new Error("You can't delete your own account");
       keepAnAdmin_(t, r, { status: "disabled" });
       t.removeWhere(x => x.username === u);
       log_(a.u, "admin", "deleted account " + u);
       return { ok: true };
     });
+  },
+  signupList(d) {
+    auth_(d.token, "admin");
+    const iso = v => v ? new Date(v).toISOString() : "";
+    return { ok: true, rows: table_("Signups").all().map(r => ({ email: r.email, name: r.name, requested: iso(r.requested), status: r.status || "pending",
+      decidedBy: r.decided_by, decidedAt: iso(r.decided_at), decision: r.decision, lastTry: iso(r.last_try) })).reverse() };
+  },
+  signupDecide(d) {                  // approve as student / faculty / admin, or reject
+    const a = auth_(d.token, "admin");
+    const emails = (d.emails || []).map(normId_).filter(Boolean), dec = d.decision;
+    if (!emails.length) throw new Error("Select at least one person");
+    if (["student", "faculty", "admin", "reject"].indexOf(dec) < 0) throw new Error("Unknown decision");
+    return withLock_(() => {
+      const su = table_("Signups"), st = table_("Students"); let n = 0;
+      emails.forEach(email => {
+        const r = su.find("email", email); if (!r) return;
+        if (dec === "student") {
+          if (!st.find("roll", email)) st.append({ roll: email, name: clean_(d.name || r.name || email.split("@")[0], 60), batch: clean_(d.batch || "", 30), status: "active", created: new Date() });
+        } else if (dec === "faculty" || dec === "admin") addStaff_(email, r.name, dec, a.u, true);
+        su.update(r, { status: dec === "reject" ? "rejected" : "approved", decision: dec, decided_by: a.u, decided_at: new Date() }); n++;
+      });
+      bumpBoard_(); log_(a.u, "admin", (dec === "reject" ? "rejected " : "approved as " + dec + ": ") + emails.join(", "));
+      return { ok: true, count: n };
+    });
+  },
+  signupRemove(d) {                  // forget a signup request (they can request again by signing in)
+    const a = auth_(d.token, "admin");
+    const emails = (d.emails || []).map(normId_).filter(Boolean);
+    return withLock_(() => { const n = table_("Signups").removeWhere(r => emails.indexOf(String(r.email)) >= 0); log_(a.u, "admin", "removed signup requests: " + emails.join(", ")); return { ok: true, count: n }; });
   },
   adminLog(d) {
     auth_(d.token, "admin");
@@ -458,116 +444,26 @@ function subOut_(r) {
 // ---------------- setup ----------------
 function setup() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  Object.keys(SHEETS).forEach(n => sheet_(ss, n));
+  Object.keys(SHEETS).forEach(n => { const sh = sheet_(ss, n); sh.getRange(1, 1, 1, SHEETS[n].length).setValues([header_(n)]); });
   const p = PropertiesService.getScriptProperties();
   if (!p.getProperty("SECRET")) p.setProperty("SECRET", Utilities.getUuid() + Utilities.getUuid());
-  Object.keys(SHEETS).forEach(n => { const sh = ss.getSheetByName(n); if (sh.getLastColumn() < SHEETS[n].length) sh.getRange(1, 1, 1, SHEETS[n].length).setValues([SHEETS[n]]); });
-  const f = table_("Faculty"), u = SETUP_ADMIN.username.toLowerCase();
-  const admins = f.all().filter(r => r.role === "admin");
-  if (!admins.length && !f.find("username", u)) f.append({ username: u, name: SETUP_ADMIN.name, pass_hash: hash_("fac:" + u + ":" + SETUP_ADMIN.password), role: "admin", created: new Date(), status: "active", must_change: "yes" });
+  const f = table_("Faculty");
+  if (!f.all().some(r => r.role === "admin" && r.status !== "disabled"))
+    FIRST_ADMINS.forEach(e => { if (!f.find("username", e)) f.append({ username: e, name: e.split("@")[0], role: "admin", status: "active", created: new Date(), added_by: "FIRST_ADMINS" }); });
   if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === "gradePending")) {
     ScriptApp.newTrigger("gradePending").timeBased().everyMinutes(5).create();
   }
-  return "Setup complete. Admin user(s): " + table_("Faculty").all().filter(r => r.role === "admin").map(r => r.username).join(", ");
-}
-
-// ---------------- demo data (for testing; remove with clearDemo) ----------------
-const DEMO_FACULTY = [
-  { username: "demo.faculty1", name: "Priya Kulkarni (demo)", password: "DemoFaculty@1" },
-  { username: "demo.faculty2", name: "Rahul Verma (demo)", password: "DemoFaculty@2" },
-];
-const DEMO_PIN = "1234";
-const DEMO_NAMES = ["Aarav Sharma", "Diya Patel", "Kabir Nair", "Ananya Iyer", "Rohan Gupta", "Sneha Kulkarni", "Vikram Reddy", "Isha Joshi", "Arjun Mehta", "Meera Pillai", "Siddharth Rao", "Zara Khan"];
-
-/** Run once from the editor: creates demo faculty, gives DEMO students PIN 1234 and realistic practice progress. */
-function seedDemo() {
-  setup();
-  const qs = JSON.parse(UrlFetchApp.fetch(PORTAL_URL + "data/questions.json", { muteHttpExceptions: true }).getContentText());
-  const mcqs = JSON.parse(UrlFetchApp.fetch(PORTAL_URL + "data/mcq.json", { muteHttpExceptions: true }).getContentText());
-  const bank = scenarioBank_(), sids = Object.keys(bank);
-  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-  const XPB = { E: 10, M: 20, H: 30 }, LEVELS = [[0, "Rookie"], [80, "Query Cadet"], [200, "Filter Fighter"], [400, "Join Ninja"], [700, "Aggregation Ace"], [1100, "Window Wizard"], [1600, "SQL Sensei"], [2100, "Placement Ready"]];
-  const day = n => Utilities.formatDate(new Date(Date.now() - n * 864e5), "Asia/Kolkata", "yyyy-MM-dd");
-  return withLock_(() => {
-    const f = table_("Faculty");
-    DEMO_FACULTY.forEach(d => { if (!f.find("username", d.username)) f.append({ username: d.username, name: d.name, pass_hash: hash_("fac:" + d.username + ":" + d.password), role: "faculty", created: new Date(), status: "active" }); });
-    const t = table_("Students");
-    if (!t.all().some(r => String(r.roll).indexOf("DEMO") === 0)) {
-      DEMO_NAMES.forEach((n, i) => t.append({ roll: "DEMO" + String(i + 1).padStart(3, "0"), name: n + " (demo)", batch: i < 6 ? "2027-A" : "2027-B", status: "active", created: new Date() }));
-    }
-    const subs = table_("Submissions");
-    const demo = table_("Students").all().filter(r => String(r.roll).indexOf("DEMO") === 0);
-    demo.forEach((r, i) => {
-      const skill = 0.15 + 0.8 * (((i * 37) % 100) / 100);           // spread from beginners to toppers
-      const st = { profile: { roll: r.roll, name: r.name, batch: r.batch }, solved: {}, attempts: {}, hints: {}, revealed: {}, drafts: {}, mcq: {}, mcqTried: {}, oa: [], days: [], badges: {}, expRead: {}, lessonRead: {}, scenario: {} };
-      qs.forEach(q => {
-        const p = skill * (1.15 - q.id / 110);
-        if (rnd() < p) {
-          const h = rnd() < 0.25 ? 1 + Math.floor(rnd() * 2) : 0, wrong = rnd() < 0.35 ? 1 + Math.floor(rnd() * 2) : 0;
-          st.solved[q.id] = { xp: Math.round(XPB[q.diff] * Math.max(0.25, 1 - 0.25 * h)) + (wrong === 0 && h === 0 ? 5 : 0), hints: h, firstTry: wrong === 0, revealed: false, ts: Date.now(), query: "-- demo progress" };
-          if (h) st.hints[q.id] = h; if (wrong) st.attempts[q.id] = wrong;
-        } else if (rnd() < p * 0.6) {
-          st.attempts[q.id] = 1 + Math.floor(rnd() * 3);
-          if (st.attempts[q.id] >= 3 && rnd() < 0.4) st.revealed[q.id] = true;
-        }
-      });
-      mcqs.forEach(m => { if (rnd() < skill * 0.8) { const ok = rnd() < Math.min(0.95, skill + 0.25); st.mcqTried[m.id] = ok ? m.ans : (m.ans + 1) % 4; st.mcq[m.id] = ok; } });
-      const active = 1 + Math.floor(skill * 10); for (let d = 0; d < active; d++) st.days.push(day(d)); st.days.sort();
-      if (skill > 0.4) st.oa.push({ date: day(1), score: Math.round(skill * 90 / 4) * 4, pct: Math.round(skill * 90 / 4) * 4, mins: 25 });
-      ["bd1", "bd2", "bd4", "de1", "de2", "de4"].slice(0, Math.floor(skill * 6)).forEach(id => st.lessonRead[id] = day(0));
-      for (let e = 1; e <= Math.floor(skill * 12); e++) st.expRead[e] = day(0);
-      // scenario answers (graded with demo feedback); two answers left pending so real AI marking can be tested
-      const nAns = Math.floor(skill * 4);
-      for (let k = 0; k < nAns; k++) {
-        const qid = sids[(i * 3 + k * 5) % sids.length], q = bank[qid];
-        if (subs.all().some(x => x.roll === r.roll && x.qid === qid)) continue;
-        const pending = (i === 4 && k === 0) || (i === 9 && k === 0);
-        const score = Math.round(Math.min(10, Math.max(2, skill * 10 + (rnd() - 0.5) * 3)) * 2) / 2;
-        const fb = { criteria: q.rubric.map(c => ({ point: c.point, max: c.marks, awarded: Math.round(c.marks * score / 10 * 2) / 2, comment: "Demo feedback." })), strengths: ["(demo) Clear structure"], improve: ["(demo) Add one concrete example"], summary: "Demo feedback generated for testing the dashboards." };
-        subs.append({ id: Utilities.getUuid().slice(0, 8), ts: new Date(), roll: r.roll, name: r.name, batch: r.batch, qid: qid, area: q.area, attempt: 1,
-          answer: "(Demo answer) " + q.model.split(". ").slice(0, 3).join(". ") + ".", status: pending ? "pending" : "ai_graded",
-          ai_score: pending ? "" : score, ai_feedback: pending ? "" : JSON.stringify(fb), final_score: pending ? "" : score, faculty_score: "", faculty_comment: "", graded_by: "", graded_at: "" });
-        if (!pending) st.scenario[qid] = score;
-      }
-      // summary numbers, computed the same way the portal does
-      let xp = 0; Object.keys(st.solved).forEach(k => xp += st.solved[k].xp);
-      const mc = Object.keys(st.mcq).filter(k => st.mcq[k]).length;
-      xp += 5 * mc + 2 * Object.keys(st.expRead).length + 3 * Object.keys(st.lessonRead).length;
-      Object.keys(st.scenario).forEach(k => xp += Math.round(2 * st.scenario[k]));
-      let lv = LEVELS[0][1]; LEVELS.forEach(l => { if (xp >= l[0]) lv = l[1]; });
-      const ids = Object.keys(st.solved).map(Number), by = d => ids.filter(id => (qs[id - 1] || {}).diff === d).length;
-      [["first", 1], ["s10", 10], ["s25", 25], ["s50", 50]].forEach(b => { if (ids.length >= b[1]) st.badges[b[0]] = day(0); });
-      table_("Students").update(table_("Students").find("roll", r.roll), {
-        pin_hash: hash_("pin:" + r.roll + ":" + DEMO_PIN), pin: pinCell_(DEMO_PIN), last_active: new Date(Date.now() - (i % 4) * 864e5), state: writeState_(JSON.stringify(st)),
-        qsum: JSON.stringify({ s: ids, a: st.attempts, h: st.hints, r: Object.keys(st.revealed).map(Number) }),
-        xp: xp, level: lv, solved: ids.length, easy: by("E"), medium: by("M"), hard: by("H"), mcq: mc, streak: active, badges: Object.keys(st.badges).length,
-        oa_best: st.oa.length ? st.oa[0].pct : 0, hints: Object.keys(st.hints).reduce((a, k) => a + st.hints[k], 0), revealed: Object.keys(st.revealed).length, exp_read: Object.keys(st.expRead).length });
-      refreshScenarioAvg_(r.roll);
-    });
-    bumpBoard_();
-    return "Demo ready: " + demo.length + " students (PIN " + DEMO_PIN + "), faculty: " + DEMO_FACULTY.map(d => d.username).join(", ");
-  });
-}
-
-/** Removes every DEMO student, the demo faculty, and their submissions and logs. */
-function clearDemo() {
-  return withLock_(() => {
-    const isDemo = r => String(r.roll).indexOf("DEMO") === 0;
-    const n = table_("Students").removeWhere(isDemo) + table_("Submissions").removeWhere(isDemo) + table_("Log").removeWhere(isDemo)
-      + table_("Faculty").removeWhere(r => DEMO_FACULTY.some(d => d.username === r.username));
-    bumpBoard_();
-    return "Removed " + n + " demo rows";
-  });
+  return "Setup complete. Admins: " + table_("Faculty").all().filter(r => r.role === "admin").map(r => r.username).join(", ");
 }
 
 // ---------------- helpers ----------------
 const WIDE_OK_ = {};
 function sheet_(ss, name) {
   let sh = ss.getSheetByName(name);
-  if (!sh) { sh = ss.insertSheet(name); sh.appendRow(SHEETS[name]); sh.setFrozenRows(1); }
+  if (!sh) { sh = ss.insertSheet(name); sh.appendRow(header_(name)); sh.setFrozenRows(1); }
   if (!WIDE_OK_[name]) {                  // a tab must be wide enough for every column (new versions add columns)
     const need = SHEETS[name].length, have = sh.getMaxColumns();
-    if (have < need) { sh.insertColumnsAfter(have, need - have); sh.getRange(1, 1, 1, need).setValues([SHEETS[name]]); }
+    if (have < need) { sh.insertColumnsAfter(have, need - have); sh.getRange(1, 1, 1, need).setValues([header_(name)]); }
     WIDE_OK_[name] = true;
   }
   return sh;
@@ -629,17 +525,39 @@ function auth_(tok, need) {
   return p;
 }
 function sign_(s) { return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(s, prop_("SECRET") || "")).replace(/=+$/, ""); }
-function bootHash_(s) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s + "|sqlquest-bootstrap")); }  // for accounts written into the sheet before setup; replaced at first login
+function verifyGoogle_(cred) {          // asks Google to check the sign-in token; only verified @newtonschool.co Workspace accounts pass
+  cred = String(cred || "");
+  if (!cred || cred.length > 5000) throw new Error("Google sign-in failed. Please try again.");
+  const res = UrlFetchApp.fetch("https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(cred), { muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200) throw new Error("Google sign-in could not be verified. Please try again.");
+  const t = JSON.parse(res.getContentText());
+  if (t.aud !== GOOGLE_CLIENT_ID) throw new Error("This sign-in was not made for SQL Quest.");
+  if (t.iss !== "accounts.google.com" && t.iss !== "https://accounts.google.com") throw new Error("Google sign-in could not be verified.");
+  if (!(Number(t.exp) * 1000 > Date.now())) throw new Error("Your Google sign-in expired. Please sign in again.");
+  const email = String(t.email || "").toLowerCase();
+  if (String(t.email_verified) !== "true" || !isNewtonEmail_(email) || t.hd !== ALLOWED_DOMAIN)
+    throw new Error("SQL Quest is only for Newton School. Please sign in with your @" + ALLOWED_DOMAIN + " Google account.");
+  return { email, name: clean_(t.name || email.split("@")[0], 60) };
+}
+function isNewtonEmail_(e) { return /^[a-z0-9._%+\-]+@[a-z0-9.\-]+$/.test(e) && e.slice(-(ALLOWED_DOMAIN.length + 1)) === "@" + ALLOWED_DOMAIN; }
+function addStaff_(email, name, role, by, fromSignup) {   // creates or upgrades a faculty/admin account (caller holds the lock)
+  if (table_("Students").find("roll", email)) throw new Error(email + " is a student. Delete the student account first, then add them as staff.");
+  const t = table_("Faculty"), cur = t.find("username", email), r = role === "admin" ? "admin" : "faculty";
+  if (cur) { if (!fromSignup) throw new Error("That person already has a faculty/admin account"); t.update(cur, { role: r, status: "active" }); }
+  else t.append({ username: email, name: clean_(name || email.split("@")[0], 60), role: r, status: "active", created: new Date(), added_by: by });
+  const su = table_("Signups"), p = su.find("email", email);
+  if (p && p.status !== "approved") su.update(p, { status: "approved", decision: r, decided_by: by, decided_at: new Date() });
+  log_(by, "admin", "added " + r + " " + email);
+  return { ok: true };
+}
 function keepAnAdmin_(t, r, patch) {
   const after = Object.assign({}, r, patch);
   const admins = t.all().filter(x => x.username !== r.username && x.role === "admin" && x.status !== "disabled").length;
   if (r.role === "admin" && r.status !== "disabled" && !(after.role === "admin" && after.status !== "disabled") && admins === 0) throw new Error("At least one active admin must remain");
 }
-function hash_(s) { return "h:" + Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s + "|" + (prop_("SECRET") || ""))); }
 function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k); }
 function withLock_(fn) { const l = LockService.getScriptLock(); l.waitLock(20000); try { return fn(); } finally { l.releaseLock(); } }
-function normRoll_(r) { return String(r || "").trim().toUpperCase().replace(/[^A-Z0-9_\-\/]/g, "").slice(0, 30); }
-function pinCell_(pin) { return "'" + String(pin); }   // stored readable for admins; the ' keeps leading zeros (0123 stays 0123)
+function normId_(r) { return String(r || "").trim().toLowerCase().replace(/[^a-z0-9._%+@\-]/g, "").slice(0, 100); }   // account ids are emails
 function cell_(v) { if (v === undefined || v === null) return ""; return typeof v === "string" && /^[=+\-@]/.test(v) ? "'" + v : v; }   // a leading ' keeps text as text in Sheets
 function clean_(v, max) { return String(v == null ? "" : v).replace(/^[=+\-@]+/, "").slice(0, max); }   // never let text become a formula
 function safeParse_(s) { try { return s ? JSON.parse(s) : null; } catch (e) { return null; } }

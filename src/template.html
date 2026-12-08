@@ -10,7 +10,8 @@
    BACKEND_URL: your Google Apps Script web-app URL (ends with /exec). Set it in data/config.json and rebuild.
    Empty = "local mode": no logins, progress stays in the browser.     */
 window.SQLQ_CONFIG = {
-  BACKEND_URL: "{{BACKEND_URL}}"
+  BACKEND_URL: "{{BACKEND_URL}}",
+  GOOGLE_CLIENT_ID: "{{GOOGLE_CLIENT_ID}}"   /* "Sign in with Google" client (public). Set google_client_id in data/config.json. */
 };
 /* ========================================================= */
 </script>
@@ -107,6 +108,8 @@ details.card>summary{cursor:pointer}
 .btn:disabled,input:disabled{opacity:.55;cursor:not-allowed}
 #viewbar:empty{display:none}#viewbar{position:sticky;top:0;z-index:20;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#1f2937;color:#fff;padding:8px 16px;font-size:14px}
 code.pin{font-size:14px;letter-spacing:2px;background:#f3f4f6;padding:2px 6px;border-radius:6px}
+.gbtn{min-height:44px;display:flex;justify-content:center;margin:14px 0 6px}
+.chip.hot,.card.hot{background:#fff4e5;border-color:#f5b041;color:#8a4b00}
 </style>
 </head>
 <body>

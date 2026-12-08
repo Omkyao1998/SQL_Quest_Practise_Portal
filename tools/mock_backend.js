@@ -5,6 +5,9 @@ const sheetCell = v => (typeof v === "string" ? (v[0] === "'" ? v.slice(1) : /^[
 const fs = require("fs"), path = require("path"), vm = require("vm"), http = require("http"), crypto = require("crypto"), zlib = require("zlib");
 const ROOT = path.join(__dirname, "..");
 
+const CLIENT_ID = (fs.readFileSync(path.join(ROOT, "backend", "Code.gs"), "utf8").match(/const GOOGLE_CLIENT_ID = "([^"]+)"/) || [])[1];
+const gcred = (email, extra) => "test|" + JSON.stringify(Object.assign({ email }, extra || {}));   // a fake Google sign-in for tests
+const glogin = (ctx, email, extra) => call(ctx, { action: "googleLogin", credential: gcred(email, extra) });
 function makeContext(opts = {}) {
   const sheets = opts.sheets || {}, props = opts.props || { GEMINI_API_KEY: opts.noAi ? "" : "test-key" }, cache = {};
   let aiBusy = !!opts.aiBusy;
@@ -47,6 +50,13 @@ function makeContext(opts = {}) {
     },
     UrlFetchApp: {
       fetch(url, o) {
+        if (url.indexOf("https://oauth2.googleapis.com/tokeninfo?id_token=") === 0) {     // fake Google: credential = "test|" + JSON of claims
+          const cred = decodeURIComponent(url.split("id_token=")[1]);
+          if (cred.indexOf("test|") !== 0) return { getResponseCode: () => 400, getContentText: () => '{"error":"invalid_token"}' };
+          const c = JSON.parse(cred.slice(5)), email = String(c.email || "");
+          const claims = Object.assign({ aud: CLIENT_ID, iss: "https://accounts.google.com", exp: String(Math.floor(Date.now() / 1000) + 3600), email_verified: "true", hd: email.split("@")[1], name: email.split("@")[0] }, c);
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(claims) };
+        }
         if (url.indexOf("data/subjective.json") >= 0) return { getResponseCode: () => 200, getContentText: () => subjective };
         const m = url.match(/data\/(questions|mcq)\.json$/);
         if (m) { const txt = fs.readFileSync(path.join(ROOT, "data", m[1] + ".json"), "utf8"); return { getResponseCode: () => 200, getContentText: () => txt }; }
@@ -80,9 +90,9 @@ function call(ctx, body) { return JSON.parse(ctx.doPost({ postData: { contents: 
 if (require.main === module) {
   const port = +process.argv[2] || 8799;
   const ctx = makeContext();
-  // seed a roster so the UI can be tried immediately
-  const adm = call(ctx, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
-  call(ctx, { action: "rosterAdd", token: adm.token, rows: [{ roll: "NST001", name: "Riya Desai", batch: "2027-A" }, { roll: "NST002", name: "Arjun Mehta", batch: "2027-A" }, { roll: "NST003", name: "Sana Khan", batch: "2027-B" }] });
+  // seed a roster so the UI can be tried immediately (first admin signs in; three students pre-approved)
+  const adm = glogin(ctx, "omkar.gokhale@newtonschool.co", { name: "Omkar Gokhale" });
+  call(ctx, { action: "rosterAdd", token: adm.token, rows: [{ email: "riya.desai@newtonschool.co", name: "Riya Desai", batch: "2027-A" }, { email: "arjun.mehta@newtonschool.co", name: "Arjun Mehta", batch: "2027-A" }, { email: "sana.khan@newtonschool.co", name: "Sana Khan", batch: "2027-B" }] });
   http.createServer((req, res) => {
     const h = { "Access-Control-Allow-Origin": "*", "Content-Type": "application/json" };
     if (req.method === "OPTIONS") { res.writeHead(204, h); return res.end(); }
@@ -93,4 +103,4 @@ if (require.main === module) {
     });
   }).listen(port, "127.0.0.1", () => console.log("mock backend on http://127.0.0.1:" + port + "/exec"));
 }
-module.exports = { makeContext, call };
+module.exports = { makeContext, call, gcred, glogin, CLIENT_ID };

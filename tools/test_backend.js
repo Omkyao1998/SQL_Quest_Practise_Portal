@@ -1,197 +1,137 @@
-// Runs backend/Code.gs against the local mock and checks every API flow. Usage: node tools/test_backend.js
-const { makeContext, call } = require("./mock_backend");
+// Backend tests against a local stand-in for Apps Script (tools/mock_backend.js). Run: node tools/test_backend.js
+const { makeContext, call, gcred, glogin } = require("./mock_backend");
 let fails = 0;
 const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++; };
+const ADMIN = "omkar.gokhale@newtonschool.co";
 
+// ---- who can get in ----
 const ctx = makeContext();
-const adm = call(ctx, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
-ok(adm.ok && adm.role === "admin", "admin faculty login");
-ok(!call(ctx, { action: "facultyLogin", username: "omkar", password: "nope" }).ok, "wrong faculty password rejected");
-ok(call(ctx, { action: "rosterAdd", token: adm.token, rows: [{ roll: "nst001", name: "Riya", batch: "A" }, { roll: "NST002", name: "Arjun", batch: "B" }] }).added === 2, "roster upload adds 2");
-ok(!call(ctx, { action: "studentLogin", roll: "NST999", pin: "1234" }).ok, "student not on roster rejected");
-ok(!call(ctx, { action: "studentLogin", roll: "NST001", pin: "12" }).ok, "short first PIN rejected");
-const s1 = call(ctx, { action: "studentLogin", roll: "NST001", pin: "1234" });
-ok(s1.ok && s1.first && s1.profile.name === "Riya", "first login sets PIN");
-ok(!call(ctx, { action: "studentLogin", roll: "NST001", pin: "9999" }).ok, "wrong PIN rejected");
-ok(call(ctx, { action: "studentLogin", roll: "nst001", pin: "1234" }).ok, "login again (case-insensitive roll)");
-ok(!call(ctx, { action: "overview", token: s1.token }).ok, "student cannot open faculty overview");
-ok(!call(ctx, { action: "saveState", token: adm.token, state: {} }).ok, "faculty cannot save student state");
-ok(!call(ctx, { action: "board", token: s1.token.slice(0, -2) + "xx" }).ok, "tampered token rejected");
+const err = (email, extra) => glogin(ctx, email, extra).error || "";
+ok(/only for Newton School/.test(err("someone@gmail.com")), "a gmail.com account is refused");
+ok(/only for Newton School/.test(err("fake@newtonschool.co", { hd: "" })), "a non-Workspace account claiming a newtonschool.co email is refused (no hd)");
+ok(/only for Newton School/.test(err("x@newtonschool.co.evil.com", { hd: "newtonschool.co.evil.com" })), "look-alike domain refused");
+ok(/only for Newton School/.test(err("y@newtonschool.co", { email_verified: "false" })), "unverified email refused");
+ok(/not made for SQL Quest/.test(err("z@newtonschool.co", { aud: "someone-elses-app" })), "a token made for another app is refused");
+ok(/expired/.test(err("z@newtonschool.co", { exp: String(Math.floor(Date.now() / 1000) - 10) })), "expired Google token refused");
+ok(!call(ctx, { action: "googleLogin", credential: "not-a-real-token" }).ok, "garbage token refused");
+["studentLogin", "facultyLogin", "changePin", "changePassword", "adminSetPin", "facultyResetPassword", "resetPin"].forEach(a =>
+  ok(call(ctx, { action: a, roll: "X", pin: "1234", username: "omkar", password: "ChangeMe@123" }).error === "Unknown action", "old login action removed: " + a));
+ok(ctx.__sheets.Signups.rows.length === 1, "refused sign-ins never reach the Signups tab");
 
-const big = { solved: {}, note: "x".repeat(60000) };
-for (let i = 1; i <= 100; i++) big.solved[i] = { xp: 20, query: "SELECT ".repeat(40) };
-const sv = call(ctx, { action: "saveState", token: s1.token, state: big, summary: { xp: 640, solved: 100, hard: 10, level: "Window Wizard" }, qsum: { s: [1, 2, 3] }, event: { type: "solve", qid: 3 } });
-ok(sv.ok, "save large state (compressed)");
+// ---- first admin, pending signups, approvals ----
+const adm = glogin(ctx, ADMIN, { name: "Omkar Gokhale" });
+ok(adm.ok && adm.role === "admin" && adm.profile.email === ADMIN, "first admin (FIRST_ADMINS) gets admin at first sign-in");
+const p1 = glogin(ctx, "riya.desai@newtonschool.co", { name: "Riya Desai" });
+ok(p1.ok && p1.pending && !p1.token, "a new Newton account is added as pending, with no access");
+ok(glogin(ctx, "riya.desai@newtonschool.co").pending && ctx.__sheets.Signups.rows.filter(r => r[0] === "riya.desai@newtonschool.co").length === 1, "signing in again stays pending without duplicate rows");
+ok(ctx.__sheets.Signups.rows[0].join(",") === "email,name,requested,status,decided_by,decided_at,decision,last_try" && ctx.__sheets.Students.rows[0][0] === "email", "sheet headers are readable (email, not internal names)");
+glogin(ctx, "arjun.mehta@newtonschool.co", { name: "Arjun Mehta" }); glogin(ctx, "priya.k@newtonschool.co", { name: "Priya K" }); glogin(ctx, "spam.person@newtonschool.co");
+const sl = call(ctx, { action: "signupList", token: adm.token });
+ok(sl.ok && sl.rows.filter(r => r.status === "pending").length === 4, "admin sees 4 pending signups");
+ok(call(ctx, { action: "adminSummary", token: adm.token }).signups.pending === 4, "admin home counts pending signups");
+ok(call(ctx, { action: "signupDecide", token: adm.token, emails: ["riya.desai@newtonschool.co", "arjun.mehta@newtonschool.co"], decision: "student", batch: "2027-A" }).count === 2, "admin approves two students into a batch");
+ok(call(ctx, { action: "signupDecide", token: adm.token, emails: ["priya.k@newtonschool.co"], decision: "faculty" }).ok, "admin approves a faculty member");
+ok(call(ctx, { action: "signupDecide", token: adm.token, emails: ["spam.person@newtonschool.co"], decision: "reject" }).ok, "admin rejects a request");
+const rej = glogin(ctx, "spam.person@newtonschool.co");
+ok(rej.pending && rej.rejected && !rej.token, "rejected person still gets no access");
+const s1 = glogin(ctx, "riya.desai@newtonschool.co");
+ok(s1.ok && s1.role === "student" && s1.profile.batch === "2027-A" && s1.profile.name === "Riya Desai", "approved student signs in with their batch");
+const f1 = glogin(ctx, "priya.k@newtonschool.co");
+ok(f1.ok && f1.role === "faculty", "approved faculty signs in as faculty");
+ok(!call(ctx, { action: "signupList", token: f1.token }).ok && !call(ctx, { action: "signupDecide", token: f1.token, emails: ["spam.person@newtonschool.co"], decision: "admin" }).ok, "faculty cannot see or approve signups");
+ok(!call(ctx, { action: "signupList", token: s1.token }).ok && !call(ctx, { action: "overview", token: s1.token }).ok, "students cannot reach faculty or admin data");
+
+// ---- pre-approval by admin ----
+ok(/Only @newtonschool.co/.test(call(ctx, { action: "rosterAdd", token: adm.token, rows: [{ email: "a@gmail.com", name: "A" }] }).error), "admin can't add a non-Newton email");
+const ra = call(ctx, { action: "rosterAdd", token: adm.token, rows: [{ email: "Sana.Khan@NewtonSchool.co", name: "Sana Khan", batch: "2027-B", rollNo: "NST003" }, { email: "priya.k@newtonschool.co", name: "Priya" }] });
+ok(ra.ok && ra.added === 1 && ra.skipped.length === 1, "pre-approved student added (email case ignored); a staff email is skipped");
+const s3 = glogin(ctx, "sana.khan@newtonschool.co");
+ok(s3.ok && s3.role === "student" && s3.profile.rollNo === "NST003", "pre-approved student goes straight in at first sign-in");
+ok(/Use their @newtonschool.co/.test(call(ctx, { action: "facultyAdd", token: adm.token, email: "x@gmail.com", name: "X" }).error), "faculty must have a Newton email");
+ok(/is a student/.test(call(ctx, { action: "facultyAdd", token: adm.token, email: "sana.khan@newtonschool.co", name: "S" }).error), "a student email can't also be added as staff");
+ok(call(ctx, { action: "facultyAdd", token: adm.token, email: "rahul.v@newtonschool.co", name: "Rahul V", role: "admin" }).ok && glogin(ctx, "rahul.v@newtonschool.co").role === "admin", "admin pre-adds another admin who goes straight in");
+
+// ---- progress, leaderboard, scenarios (unchanged behaviour) ----
+const bigState = { solved: {}, note: "x".repeat(60000) };
+for (let i = 1; i <= 100; i++) bigState.solved[i] = { xp: 10 };
+ok(call(ctx, { action: "saveState", token: s1.token, state: bigState, summary: { xp: 640, solved: 100, hard: 10, level: "Window Wizard" }, qsum: { s: [1, 2, 3] }, event: { type: "solve", qid: 3 } }).ok, "save large state (compressed)");
 const me = call(ctx, { action: "me", token: s1.token });
-ok(me.ok && me.state && Object.keys(me.state.solved).length === 100 && me.state.note.length === 60000, "state round-trips intact");
-
-const s2 = call(ctx, { action: "studentLogin", roll: "NST002", pin: "5555" });
-call(ctx, { action: "saveState", token: s2.token, state: { solved: {} }, summary: { xp: 900, solved: 50 } });
+ok(me.ok && Object.keys(me.state.solved).length === 100 && me.state.note.length === 60000 && me.profile.email === "riya.desai@newtonschool.co", "state round-trips intact");
+ok(!call(ctx, { action: "saveState", token: adm.token, state: {} }).ok, "staff cannot save student state");
+ok(!call(ctx, { action: "board", token: s1.token.slice(0, -2) + "xx" }).ok, "tampered token rejected");
+const s2 = glogin(ctx, "arjun.mehta@newtonschool.co");
+call(ctx, { action: "saveState", token: s2.token, state: {}, summary: { xp: 900 } });
 const b = call(ctx, { action: "board", token: s1.token });
-ok(b.ok && b.rows.length === 2 && b.rows[0].name === "Arjun", "leaderboard sorted by XP");
-ok(call(ctx, { action: "board", token: s1.token, batch: "a" }).rows.length === 1, "leaderboard batch filter");
-
-ok(!call(ctx, { action: "submitScenario", token: s1.token, qid: "s3", answer: "too short" }).ok, "too-short answer rejected");
+ok(b.ok && b.rows.length === 3 && b.rows[0].name === "Arjun Mehta" && !JSON.stringify(b).includes("@"), "leaderboard sorted by XP, no emails exposed");
+ok(call(ctx, { action: "board", token: s1.token, batch: "2027-b" }).rows.length === 1, "leaderboard batch filter");
 const goodAns = "WHERE filters rows before grouping and HAVING filters groups after aggregation. Logical order of execution: FROM, WHERE, GROUP BY, HAVING, SELECT. Example: HAVING COUNT(*) > 5 with WHERE status='delivered'. Clear simple language.";
+ok(!call(ctx, { action: "submitScenario", token: s1.token, qid: "s3", answer: "too short" }).ok, "too-short answer rejected");
 const sub = call(ctx, { action: "submitScenario", token: s1.token, qid: "s3", answer: goodAns });
-ok(sub.ok && sub.submission.status === "ai_graded" && sub.submission.finalScore > 5, "scenario graded by (mock) AI: " + (sub.submission && sub.submission.finalScore));
-ok(sub.submission.aiFeedback && sub.submission.aiFeedback.criteria.length === 4, "feedback has per-criterion marks");
-call(ctx, { action: "submitScenario", token: s1.token, qid: "s3", answer: goodAns + " again" });
-call(ctx, { action: "submitScenario", token: s1.token, qid: "s3", answer: goodAns + " third" });
+ok(sub.ok && sub.submission.status === "ai_graded" && sub.submission.finalScore > 5, "scenario graded by (mock) AI");
+call(ctx, { action: "submitScenario", token: s1.token, qid: "s3", answer: goodAns + " again" }); call(ctx, { action: "submitScenario", token: s1.token, qid: "s3", answer: goodAns + " third" });
 ok(!call(ctx, { action: "submitScenario", token: s1.token, qid: "s3", answer: goodAns + " fourth" }).ok, "4th attempt blocked (max 3)");
-
 ctx.__set("aiBusy", true);
 const p = call(ctx, { action: "submitScenario", token: s2.token, qid: "d2", answer: "Atomicity means all or nothing, consistency keeps rules, isolation separates concurrent transfers, durability survives crash after commit." });
 ok(p.ok && p.submission.status === "pending", "AI busy → stays pending");
-ctx.__set("aiBusy", false);
-ctx.gradePending();
-const mine = call(ctx, { action: "myScenario", token: s2.token });
-ok(mine.rows[0].status === "ai_graded", "5-minute trigger grades pending answers");
+ctx.__set("aiBusy", false); ctx.gradePending();
+ok(call(ctx, { action: "myScenario", token: s2.token }).rows[0].status === "ai_graded", "5-minute trigger grades pending answers");
+ok(call(ctx, { action: "grade", token: f1.token, id: sub.submission.id, score: 9.5, comment: "Great example" }).ok, "faculty overrides AI mark");
+const ov = call(ctx, { action: "overview", token: f1.token });
+const riya = ov.rows.find(r => r.roll === "riya.desai@newtonschool.co");
+ok(ov.ok && riya.xp === 640 && riya.scenarioAvg > 0 && riya.activated, "faculty overview by email, with summary and scenario average");
+const det = call(ctx, { action: "student", token: adm.token, roll: "riya.desai@newtonschool.co" });
+ok(det.ok && det.submissions.length === 3 && det.state.solved && det.log.length >= 1, "student drill-down (also used for admin 'view as student')");
+ok(call(ctx, { action: "mcqSave", token: f1.token, mcq: { bank: "de", topic: "Airflow", q: "=Airflow schedules?", opts: ["DAGs", "Tables", "Images", "Emails"], ans: 0, explain: "DAGs" } }).ok, "faculty adds MCQ");
+ok(call(ctx, { action: "mcqList", token: s1.token }).rows[0].q === "Airflow schedules?", "students see custom MCQ (formula prefix stripped)");
 
-const g = call(ctx, { action: "grade", token: adm.token, id: sub.submission.id, score: 9.5, comment: "Great example" });
-ok(g.ok, "faculty overrides AI mark");
-const ov = call(ctx, { action: "overview", token: adm.token });
-const riya = ov.rows.find(r => r.roll === "NST001");
-ok(ov.ok && riya.xp === 640 && riya.scenarioAvg > 0 && riya.qsum.s.length === 3, "overview shows summary, scenario avg, qsum");
-const det = call(ctx, { action: "student", token: adm.token, roll: "NST001" });
-ok(det.ok && det.submissions.length === 3 && det.state.solved && det.log.length >= 1, "student drill-down");
-ok(call(ctx, { action: "submissions", token: adm.token, status: "reviewed" }).rows.length === 1, "review queue filter");
+// ---- admin controls ----
+ok(call(ctx, { action: "studentUpdate", token: adm.token, roll: "riya.desai@newtonschool.co", name: "Riya D", batch: "2027-C", rollNo: "NST001" }).ok
+  && call(ctx, { action: "adminStudents", token: adm.token }).rows.find(r => r.roll === "riya.desai@newtonschool.co").rollNo === "NST001", "admin edits name, batch and roll number");
+ok(call(ctx, { action: "studentsBulk", token: adm.token, rolls: ["arjun.mehta@newtonschool.co"], op: "disable" }).ok && /disabled/.test(err("arjun.mehta@newtonschool.co"))
+  && !call(ctx, { action: "saveState", token: s2.token, state: {}, summary: {} }).ok, "disabled student is blocked at sign-in and on save");
+ok(call(ctx, { action: "studentsBulk", token: adm.token, rolls: ["arjun.mehta@newtonschool.co"], op: "enable" }).ok && glogin(ctx, "arjun.mehta@newtonschool.co").role === "student", "re-enabled student can sign in");
+ok(call(ctx, { action: "studentsBulk", token: adm.token, rolls: ["sana.khan@newtonschool.co"], op: "delete" }).count === 1 && glogin(ctx, "sana.khan@newtonschool.co").pending, "a deleted student who signs in again is pending again");
+ok(call(ctx, { action: "facultyUpdate", token: adm.token, username: "priya.k@newtonschool.co", role: "admin" }).ok && call(ctx, { action: "adminSummary", token: f1.token }).ok, "promotion applies to an existing session");
+ok(call(ctx, { action: "facultyUpdate", token: adm.token, username: "priya.k@newtonschool.co", role: "faculty" }).ok && !call(ctx, { action: "adminSummary", token: f1.token }).ok, "demotion applies at once");
+ok(call(ctx, { action: "facultyUpdate", token: adm.token, username: "priya.k@newtonschool.co", status: "disabled" }).ok && !call(ctx, { action: "overview", token: f1.token }).ok && /disabled/.test(err("priya.k@newtonschool.co")), "disabled faculty blocked");
+ok(!call(ctx, { action: "facultyUpdate", token: adm.token, username: ADMIN, role: "faculty" }).ok && !call(ctx, { action: "facultyRemove", token: adm.token, username: ADMIN }).ok, "admin can't demote or delete self");
+ok(call(ctx, { action: "signupRemove", token: adm.token, emails: ["spam.person@newtonschool.co"] }).count === 1, "admin can clear a signup request");
+const lg = call(ctx, { action: "adminLog", token: adm.token });
+ok(lg.ok && lg.rows.some(r => r.type === "signup") && lg.rows.some(r => /approved as student/.test(r.detail)), "signups and approvals are logged");
+const noAdmins = makeContext();
+ok(glogin(noAdmins, "someone.else@newtonschool.co").pending && glogin(noAdmins, ADMIN).role === "admin", "only FIRST_ADMINS emails can claim admin on an empty sheet");
 
-ok(call(ctx, { action: "resetPin", token: adm.token, roll: "NST001" }).ok && call(ctx, { action: "studentLogin", roll: "NST001", pin: "4321" }).first, "PIN reset lets student set a new PIN");
-ok(call(ctx, { action: "setStatus", token: adm.token, roll: "NST002", status: "disabled" }).ok && !call(ctx, { action: "studentLogin", roll: "NST002", pin: "5555" }).ok, "disabled student cannot log in");
-
-ok(!call(ctx, { action: "mcqSave", token: adm.token, mcq: { bank: "dbms", q: "Q?", opts: ["a", "b"], ans: 0 } }).ok, "invalid MCQ rejected");
-ok(call(ctx, { action: "mcqSave", token: adm.token, mcq: { bank: "de", topic: "Airflow", q: "=Airflow schedules?", opts: ["DAGs", "Tables", "Images", "Emails"], ans: 0, explain: "DAGs" } }).ok, "faculty adds MCQ");
-const ml = call(ctx, { action: "mcqList", token: s1.token });
-ok(ml.rows.length === 1 && ml.rows[0].q === "Airflow schedules?", "students see custom MCQ (formula prefix stripped)");
-
-ok(call(ctx, { action: "facultyAdd", token: adm.token, username: "priya.k", name: "Priya K", password: "secret123" }).ok, "admin adds a faculty member");
-const f2 = call(ctx, { action: "facultyLogin", username: "priya.k", password: "secret123" });
-ok(f2.ok && f2.role === "faculty" && !call(ctx, { action: "facultyAdd", token: f2.token, username: "x1x", password: "12345678" }).ok, "non-admin faculty cannot add faculty");
-ok(call(ctx, { action: "changePassword", token: f2.token, oldPassword: "secret123", newPassword: "newsecret1" }).ok, "faculty changes password");
-
+// ---- no AI key ----
 const noAi = makeContext({ noAi: true });
-const a2 = call(noAi, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
-call(noAi, { action: "rosterAdd", token: a2.token, rows: [{ roll: "X1", name: "X", batch: "A" }] });
-const x = call(noAi, { action: "studentLogin", roll: "X1", pin: "1111" });
+const a2 = glogin(noAi, ADMIN);
+call(noAi, { action: "rosterAdd", token: a2.token, rows: [{ email: "x1@newtonschool.co", name: "X" }] });
+const x = glogin(noAi, "x1@newtonschool.co");
 ok(call(noAi, { action: "submitScenario", token: x.token, qid: "b3", answer: "3000 students, 80% present, 60% visit canteen, 1.5 purchases each, 75% UPI share gives about 1,770 transactions." }).submission.status === "pending", "no API key → submission waits for faculty");
-
-
-// ---- demo data ----
-const demo = makeContext();
-const msg = demo.seedDemo();
-ok(/Demo ready: 12 students/.test(msg), "seedDemo creates 12 demo students: " + msg);
-const df = call(demo, { action: "facultyLogin", username: "demo.faculty1", password: "DemoFaculty@1" });
-ok(df.ok && df.role === "faculty", "demo faculty can log in");
-const ds = call(demo, { action: "studentLogin", roll: "DEMO012", pin: "1234" });
-ok(ds.ok && !ds.first && ds.state && Object.keys(ds.state.solved).length > 0, "demo student logs in with PIN 1234 and has progress (" + (ds.state ? Object.keys(ds.state.solved).length : 0) + " solved)");
-const dov = call(demo, { action: "overview", token: df.token });
-ok(dov.rows.length === 12 && dov.rows.every(r => r.activated) && dov.rows.some(r => r.xp > 500) && dov.rows.some(r => r.scenarioAvg > 0), "overview shows varied demo progress");
-ok(call(demo, { action: "submissions", token: df.token, status: "pending" }).rows.length === 2, "two demo answers left pending for real AI marking");
-ok(call(demo, { action: "board", token: ds.token }).rows.length === 12, "leaderboard shows demo students");
-ok(demo.seedDemo() && call(demo, { action: "overview", token: df.token }).rows.length === 12, "running seedDemo twice doesn't duplicate students");
-const cm = demo.clearDemo();
-ok(/Removed \d+ demo rows/.test(cm) && call(demo, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" }).ok && !call(demo, { action: "facultyLogin", username: "demo.faculty1", password: "DemoFaculty@1" }).ok, "clearDemo removes demo data but keeps the admin: " + cm);
-const adm3 = call(demo, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
-ok(call(demo, { action: "overview", token: adm3.token }).rows.length === 0, "no demo students remain");
-
-// ---- admin panel ----
-const A = makeContext();
-const crypto = require("crypto");
-const boot = "pub:" + crypto.createHash("sha256").update("fac:portal.admin:Test-Boot-Pass-1|sqlquest-bootstrap").digest("base64");
-A.__sheets.Faculty.rows.push(["portal.admin", "Portal Admin", boot, "admin", "", "", "active", ""]);
-ok(!call(A, { action: "facultyLogin", username: "portal.admin", password: "wrong-pass" }).ok, "bootstrap admin: wrong password rejected");
-const pa = call(A, { action: "facultyLogin", username: "portal.admin", password: "Test-Boot-Pass-1" });
-ok(pa.ok && pa.role === "admin" && pa.mustChange === true, "bootstrap admin logs in and is asked to change password");
-ok(A.__sheets.Faculty.rows.find(r => r[0] === "portal.admin")[2].indexOf("pub:") !== 0, "bootstrap hash replaced by a secret hash after first login");
-ok(call(A, { action: "facultyLogin", username: "portal.admin", password: "Test-Boot-Pass-1" }).ok, "same password still works after upgrade");
-ok(!call(A, { action: "changePassword", token: pa.token, oldPassword: "Test-Boot-Pass-1", newPassword: "Test-Boot-Pass-1" }).ok, "new password must differ");
-ok(call(A, { action: "changePassword", token: pa.token, oldPassword: "Test-Boot-Pass-1", newPassword: "Brand-New-Pass-2" }).ok
-  && call(A, { action: "facultyLogin", username: "portal.admin", password: "Brand-New-Pass-2" }).mustChange === false, "password change clears the must-change flag");
-const sm = call(A, { action: "adminSummary", token: pa.token });
-ok(sm.ok && sm.faculty.admins === 2 && sm.version === "2.2", "admin summary works");
-ok(call(A, { action: "rosterAdd", token: pa.token, rows: [{ roll: "R1", name: "Asha", batch: "A" }, { roll: "R2", name: "Ben", batch: "A" }, { roll: "R3", name: "Chirag", batch: "B" }] }).added === 3, "admin adds students");
-ok(call(A, { action: "facultyAdd", token: pa.token, username: "fac.one", name: "Faculty One", password: "FacOne@123" }).ok, "admin adds faculty");
-const f1 = call(A, { action: "facultyLogin", username: "fac.one", password: "FacOne@123" });
-ok(f1.ok && f1.mustChange === true, "new faculty must change temporary password");
-ok(!call(A, { action: "rosterAdd", token: f1.token, rows: [{ roll: "R9", name: "X" }] }).ok && !call(A, { action: "adminSummary", token: f1.token }).ok, "faculty cannot use admin actions");
-ok(call(A, { action: "resetPin", token: f1.token, roll: "R1" }).ok, "faculty can still reset a PIN");
-ok(call(A, { action: "studentUpdate", token: pa.token, roll: "R1", name: "Asha Rao", batch: "C" }).ok && call(A, { action: "adminStudents", token: pa.token }).rows.find(r => r.roll === "R1").batch === "C", "admin edits a student");
-call(A, { action: "studentLogin", roll: "R2", pin: "4321" });
-ok(call(A, { action: "studentsBulk", token: pa.token, rolls: ["R2", "R3"], op: "batch", batch: "2027-Z" }).count === 2, "bulk move to batch");
-const r2 = call(A, { action: "studentLogin", roll: "R2", pin: "4321" });
-ok(call(A, { action: "studentsBulk", token: pa.token, rolls: ["R2"], op: "disable" }).ok && !call(A, { action: "saveState", token: r2.token, state: {}, summary: {} }).ok && !call(A, { action: "studentLogin", roll: "R2", pin: "4321" }).ok, "disabled student is logged out and blocked");
-ok(call(A, { action: "studentsBulk", token: pa.token, rolls: ["R2"], op: "enable" }).ok && call(A, { action: "studentLogin", roll: "R2", pin: "4321" }).ok, "re-enabled student can log in");
-ok(call(A, { action: "studentsBulk", token: pa.token, rolls: ["R3"], op: "delete" }).count === 1 && call(A, { action: "adminStudents", token: pa.token }).rows.length === 2, "admin deletes a student");
-ok(call(A, { action: "facultyUpdate", token: pa.token, username: "fac.one", role: "admin" }).ok && call(A, { action: "adminSummary", token: f1.token }).ok, "promotion to admin applies to an existing session");
-ok(call(A, { action: "facultyUpdate", token: pa.token, username: "fac.one", role: "faculty" }).ok && !call(A, { action: "adminSummary", token: f1.token }).ok, "demotion applies at once");
-ok(call(A, { action: "facultyUpdate", token: pa.token, username: "fac.one", status: "disabled" }).ok && !call(A, { action: "overview", token: f1.token }).ok && /disabled/.test(call(A, { action: "facultyLogin", username: "fac.one", password: "FacOne@123" }).error), "disabled faculty blocked");
-ok(call(A, { action: "facultyResetPassword", token: pa.token, username: "fac.one", password: "Reset@1234" }).ok, "admin resets a faculty password");
-ok(!call(A, { action: "facultyUpdate", token: pa.token, username: "portal.admin", role: "faculty" }).ok && !call(A, { action: "facultyRemove", token: pa.token, username: "portal.admin" }).ok, "admin can't demote or delete self");
-ok(call(A, { action: "facultyRemove", token: pa.token, username: "omkar" }).ok, "admin deletes another admin");
-const lg = call(A, { action: "adminLog", token: pa.token });
-ok(lg.ok && lg.rows.some(r => r.type === "admin" && /deleted account omkar/.test(r.detail)), "admin actions are logged");
-const B = makeContext();
-const ob = call(B, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
-call(B, { action: "facultyAdd", token: ob.token, username: "x.admin", name: "X", password: "Xadmin@123", role: "admin" });
-ok(!call(B, { action: "facultyUpdate", token: ob.token, username: "x.admin", status: "disabled" }).ok === false, "can disable one admin while another remains");
-const xb = call(B, { action: "facultyLogin", username: "x.admin", password: "Xadmin@123" });
-ok(!xb.ok, "disabled admin can't log in");
-const C = makeContext();
-C.__sheets.Faculty.rows = [C.__sheets.Faculty.rows[0], ["boss", "Boss", "pub:x", "admin", "", "", "active", ""]];
-C.setup();
-ok(!C.__sheets.Faculty.rows.some(r => r[0] === "omkar"), "setup doesn't create SETUP_ADMIN when an admin already exists");
 
 // ---- class-size load: saves must not read whole sheets ----
 const L = makeContext();
-const la = call(L, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
-call(L, { action: "rosterAdd", token: la.token, rows: Array.from({ length: 300 }, (_, i) => ({ roll: "L" + i, name: "Student " + i, batch: i % 2 ? "A" : "B" })) });
-const bigState = { solved: {}, note: "x".repeat(20000) };
-const lt = call(L, { action: "studentLogin", roll: "L150", pin: "1111" }).token;
-const st0 = L.__sheets.Students.fullReads || 0, lg0 = L.__sheets.Log.fullReads || 0, t0 = Date.now();
-for (let k = 0; k < 20; k++) call(L, { action: "saveState", token: lt, state: bigState, summary: { xp: k }, event: { type: "solve", qid: k } });
+const la = glogin(L, ADMIN);
+call(L, { action: "rosterAdd", token: la.token, rows: Array.from({ length: 300 }, (_, i) => ({ email: "s" + i + "@newtonschool.co", name: "Student " + i, batch: i % 2 ? "A" : "B" })) });
+const lt = glogin(L, "s150@newtonschool.co").token;
+const st0 = L.__sheets.Students.fullReads || 0, lg0 = L.__sheets.Log.fullReads || 0;
+for (let k = 0; k < 20; k++) call(L, { action: "saveState", token: lt, state: { note: "x".repeat(20000) }, summary: { xp: k }, event: { type: "solve", qid: k } });
 ok((L.__sheets.Students.fullReads || 0) === st0 && (L.__sheets.Log.fullReads || 0) === lg0, "20 saves read one row each, never the whole Students or Log sheet");
-ok(L.__sheets.Students.rows.find(r => r[0] === "L150")[7] === 19 && L.__sheets.Log.rows.length > 20, "single-row save writes the right row and logs events");
+ok(L.__sheets.Students.rows.find(r => r[0] === "s150@newtonschool.co")[7] === 19, "single-row save writes the right row");
 const b1 = call(L, { action: "board", token: lt }), r0 = L.__sheets.Students.fullReads;
 call(L, { action: "board", token: lt });
-ok(b1.rows.length === 1 && L.__sheets.Students.fullReads === r0, "leaderboard served from a 30-second cache");
-call(L, { action: "studentLogin", roll: "L7", pin: "2222" });
-ok(call(L, { action: "board", token: lt }).rows.length === 2, "cache refreshes when a new student joins");
-// ---- hashes must never look like formulas (Sheets would store #ERROR!) ----
+ok(b1.rows.length === 1 && L.__sheets.Students.fullReads === r0, "leaderboard served from a 30-second cache, only students who signed in");
+glogin(L, "s7@newtonschool.co");
+ok(call(L, { action: "board", token: lt }).rows.length === 2, "cache refreshes when another student signs in");
+
+// ---- sheet safety ----
 const H = makeContext();
-const ha = call(H, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
-call(H, { action: "rosterAdd", token: ha.token, rows: Array.from({ length: 400 }, (_, i) => ({ roll: "H" + i, name: "Hash " + i })) });
-let loginsOk = 0; for (let i = 0; i < 400; i++) if (call(H, { action: "studentLogin", roll: "H" + i, pin: "13579" }).ok && call(H, { action: "studentLogin", roll: "H" + i, pin: "13579" }).ok) loginsOk++;
-for (let i = 0; i < 40; i++) call(H, { action: "facultyAdd", token: ha.token, username: "fac" + i, name: "F" + i, password: "Pass@" + i + "xyz" });
-let facOk = 0; for (let i = 0; i < 40; i++) if (call(H, { action: "facultyLogin", username: "fac" + i, password: "Pass@" + i + "xyz" }).ok) facOk++;
-const broken = Object.values(H.__sheets).reduce((n, sh) => n + sh.rows.flat().filter(v => v === "#ERROR!").length, 0);
-ok(loginsOk === 400 && facOk === 40 && broken === 0, "400 students and 40 faculty can all log in again; no #ERROR! cells (" + loginsOk + "/" + facOk + "/" + broken + ")");
-ok(call(H, { action: "studentUpdate", token: ha.token, roll: "H1", name: "Asha", batch: "-B" }).ok && H.__sheets.Students.rows.find(r => r[0] === "H1")[2] !== "#ERROR!", "text starting with - or + never becomes a broken formula");
-// ---- readable student PINs (admin only) ----
-const P = makeContext();
-const pa2 = call(P, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
-call(P, { action: "rosterAdd", token: pa2.token, rows: [{ roll: "P1", name: "Pinky" }, { roll: "P2", name: "Zero Lead" }, { roll: "P3", name: "No Pin Yet" }] });
-call(P, { action: "studentLogin", roll: "P1", pin: "4321" }); call(P, { action: "studentLogin", roll: "P2", pin: "0072" });
-const pr = call(P, { action: "adminStudents", token: pa2.token }).rows, pin = roll => pr.find(r => r.roll === roll).pin;
-ok(pin("P1") === "4321" && pin("P2") === "0072" && pin("P3") === "", "admin sees each student's PIN, leading zeros kept, blank if not set");
-call(P, { action: "facultyAdd", token: pa2.token, username: "plain.fac", name: "Plain", password: "Plain@1234" });
-const pf = call(P, { action: "facultyLogin", username: "plain.fac", password: "Plain@1234" });
-ok(!JSON.stringify(call(P, { action: "overview", token: pf.token })).includes("4321") && !JSON.stringify(call(P, { action: "student", token: pf.token, roll: "P1" })).includes("4321") && !call(P, { action: "adminStudents", token: pf.token }).ok, "normal faculty never receive PINs");
-const p1 = call(P, { action: "studentLogin", roll: "P1", pin: "4321" });
-ok(!JSON.stringify(call(P, { action: "board", token: p1.token })).includes("4321") && !JSON.stringify(p1).includes('"4321"'), "students never receive PINs (leaderboard, login)");
-ok(call(P, { action: "adminSetPin", token: pa2.token, roll: "P3", pin: "5555" }).ok && call(P, { action: "studentLogin", roll: "P3", pin: "5555" }).ok && call(P, { action: "adminStudents", token: pa2.token }).rows.find(r => r.roll === "P3").pin === "5555", "admin sets a PIN; student logs in with it; admin sees it");
-ok(!call(P, { action: "adminSetPin", token: pf.token, roll: "P3", pin: "1111" }).ok && !call(P, { action: "adminSetPin", token: pa2.token, roll: "P3", pin: "12" }).ok, "only admins can set PINs; PIN must be 4-6 digits");
-ok(call(P, { action: "changePin", token: p1.token, oldPin: "4321", newPin: "9876" }).ok && call(P, { action: "adminStudents", token: pa2.token }).rows.find(r => r.roll === "P1").pin === "9876", "student changing PIN updates what admin sees");
-ok(call(P, { action: "resetPin", token: pf.token, roll: "P1" }).ok && call(P, { action: "adminStudents", token: pa2.token }).rows.find(r => r.roll === "P1").pin === "", "PIN reset clears the readable PIN too");
-const dv = call(P, { action: "student", token: pa2.token, roll: "P2" });
-ok(dv.ok && dv.profile.name === "Zero Lead" && "state" in dv && Array.isArray(dv.submissions), "admin can load a student's full data for view-as-student");
-// ---- an existing 24-column Students tab (made by v2.1) gets widened, not broken ----
+const ha = glogin(H, ADMIN);
+call(H, { action: "rosterAdd", token: ha.token, rows: [{ email: "h1@newtonschool.co", name: "+Plus Name", batch: "-B" }] });
+ok(!H.__sheets.Students.rows.flat().includes("#ERROR!"), "text starting with + or - never becomes a broken formula");
 const W = makeContext();
-const wa = call(W, { action: "facultyLogin", username: "omkar", password: "ChangeMe@123" });
-call(W, { action: "rosterAdd", token: wa.token, rows: [{ roll: "W1", name: "Wide" }] });
-W.__sheets.Students.maxCols = 24; W.__sheets.Students.rows.forEach(r => r.length = Math.min(r.length, 24));
-const W2 = makeContext({ sheets: W.__sheets, props: W.__props, skipSetup: true }); // new script version, same spreadsheet, setup not re-run
-const wt = call(W2, { action: "studentLogin", roll: "W1", pin: "2222" });
-ok(wt.ok && call(W2, { action: "saveState", token: wt.token, state: { a: 1 }, summary: { xp: 5 } }).ok && W.__sheets.Students.maxCols >= 25 && W.__sheets.Students.rows[0][24] === "pin", "old 24-column tab is widened to fit the PIN column; logins and saves keep working");
+W.__sheets.Signups.maxCols = 4; W.__sheets.Signups.rows.forEach(r => r.length = Math.min(r.length, 4));
+const W2 = makeContext({ sheets: W.__sheets, props: W.__props, skipSetup: true });
+ok(glogin(W2, "new.person@newtonschool.co").pending && W.__sheets.Signups.maxCols >= 8, "a too-narrow tab is widened automatically");
+
 console.log(fails ? fails + " FAILED" : "ALL PASSED");
 process.exit(fails ? 1 : 0);

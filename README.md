@@ -23,7 +23,7 @@ Questions are aimed at Data Analyst, Business Analyst, BI Analyst and Data Scien
 ## For students
 
 1. Open the link above (works on laptop and phone; Chrome recommended).
-2. Choose **Student**, type your roll number and pick a 4-6 digit PIN on your first login (your admin adds you to the roster first).
+2. Click **Sign in** and choose your **@newtonschool.co** Google account. First time? Your request waits until an admin approves it (or the admin has pre-approved you).
 3. Go world by world. Try without hints first.
 
 Once your faculty switches on class logins, your progress is saved to your account and works on any device. Until then it stays in your browser.
