@@ -28,7 +28,7 @@ SQL Quest is a static website on GitHub Pages. A real SQL engine (SQLite) runs i
 
 ## Two ways to run it
 
-1. **With the backend (how the live portal runs).** Only Newton School accounts get in: everyone signs in with their **@newtonschool.co** Google account, and an admin approves each new person as student, faculty or admin (or pre-approves them by email). Progress is saved to your Google Sheet, so students can switch devices. Faculty get the dashboard, analytics, review queue and MCQ manager; admins also get Sign-up requests and an Admin panel to manage accounts. Setup: [BACKEND_SETUP.md](BACKEND_SETUP.md).
+1. **With the backend (how the live portal runs).** Only Newton School accounts get in. Students sign in with their **@nst.rishihood.com** Google account and become students automatically. Staff sign in with **@newtonschool.co**, and an admin approves each new person as student, faculty or admin (or pre-approves them by email). Progress is saved to your Google Sheet, so students can switch devices. Faculty get the dashboard, analytics, review queue and MCQ manager; admins also get Sign-up requests and an Admin panel to manage accounts. Setup: [BACKEND_SETUP.md](BACKEND_SETUP.md).
 2. **Without the backend (local mode).** No login. Progress stays in each student's browser, scenario questions become self-check (model answer only), and there's no leaderboard or faculty view. This happens automatically when `data/config.json` has no `backend_url`.
 
 ## How the gamification works

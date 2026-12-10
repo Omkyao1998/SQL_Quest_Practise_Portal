@@ -9,30 +9,35 @@ const CLIENT_ID = (fs.readFileSync(path.join(ROOT, "backend", "Code.gs"), "utf8"
 const gcred = (email, extra) => "test|" + JSON.stringify(Object.assign({ email }, extra || {}));   // a fake Google sign-in for tests
 const glogin = (ctx, email, extra) => call(ctx, { action: "googleLogin", credential: gcred(email, extra) });
 function makeContext(opts = {}) {
-  const sheets = opts.sheets || {}, props = opts.props || { GEMINI_API_KEY: opts.noAi ? "" : "test-key" }, cache = {};
+  const sheets = opts.sheets || {}, props = opts.props || { GEMINI_API_KEY: opts.noAi ? "" : "test-key", OWNER_EMAIL: "owner@example.com" }, cache = {};
   let aiBusy = !!opts.aiBusy;
   function Sheet(name) { this.name = name; this.rows = []; this.maxCols = 26; }
   Sheet.prototype = {
     appendRow(a) { this.maxCols = Math.max(this.maxCols, a.length); this.rows.push(a.map(sheetCell)); },
     setFrozenRows() {},
-    getDataRange() { const s = this; s.fullReads = (s.fullReads || 0) + 1; return { getValues: () => s.rows.map(r => r.slice()) }; },
+    getDataRange() { const s = this; s.fullReads = (s.fullReads || 0) + 1; return { getValues: () => s.rows.map(r => r.slice()), getDisplayValues: () => s.rows.map(r => r.map(v => v == null ? "" : String(v))) }; },
+    getName() { return this.name; },
     deleteRow(r) { this.rows.splice(r - 1, 1); },
     getLastColumn() { return this.rows.length ? Math.max(...this.rows.map(r => r.length)) : 0; },
     getLastRow() { return this.rows.length; },
     getMaxColumns() { return this.maxCols; },
     insertColumnsAfter(after, n) { this.maxCols += n; },
-    getRange(r, c, nr, nc) { const s = this; if (c - 1 + (nc || 1) > s.maxCols) throw new Error("The coordinates of the range are outside the dimensions of the sheet."); return { getValues() { if ((nr || 1) > 1 && (nc || 1) > 1) s.fullReads = (s.fullReads || 0) + 1; const out = []; for (let i = 0; i < (nr || 1); i++) { const row = s.rows[r - 1 + i] || []; const o = []; for (let j = 0; j < (nc || 1); j++) o.push(row[c - 1 + j] === undefined ? "" : row[c - 1 + j]); out.push(o); } return out; }, getValue() { const row = s.rows[r - 1] || []; return row[c - 1] === undefined ? "" : row[c - 1]; }, setValue(v) { const row = s.rows[r - 1] || (s.rows[r - 1] = []); row[c - 1] = sheetCell(v); }, setValues(v) { for (let i = 0; i < v.length; i++) { const row = s.rows[r - 1 + i] || (s.rows[r - 1 + i] = []); for (let j = 0; j < v[i].length; j++) row[c - 1 + j] = sheetCell(v[i][j]); } } }; },
+    getRange(r, c, nr, nc) { const s = this; if (c - 1 + (nc || 1) > s.maxCols) throw new Error("The coordinates of the range are outside the dimensions of the sheet."); return { getValues() { if ((nr || 1) > 1 && (nc || 1) > 1) s.fullReads = (s.fullReads || 0) + 1; const out = []; for (let i = 0; i < (nr || 1); i++) { const row = s.rows[r - 1 + i] || []; const o = []; for (let j = 0; j < (nc || 1); j++) o.push(row[c - 1 + j] === undefined ? "" : row[c - 1 + j]); out.push(o); } return out; }, getValue() { const row = s.rows[r - 1] || []; return row[c - 1] === undefined ? "" : row[c - 1]; }, setValue(v) { const row = s.rows[r - 1] || (s.rows[r - 1] = []); row[c - 1] = sheetCell(v); }, clearContent() { for (let i = 0; i < (nr || 1); i++) { const row = s.rows[r - 1 + i]; if (row) for (let j = 0; j < (nc || 1); j++) row[c - 1 + j] = ""; } while (s.rows.length > 1 && s.rows[s.rows.length - 1].every(x => x === "" || x === undefined)) s.rows.pop(); }, setValues(v) { for (let i = 0; i < v.length; i++) { const row = s.rows[r - 1 + i] || (s.rows[r - 1 + i] = []); for (let j = 0; j < v[i].length; j++) row[c - 1 + j] = sheetCell(v[i][j]); } } }; },
   };
   const ss = { getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = new Sheet(n)) };
+  // other Google Sheets that faculty connect: opts.external = { <fileId>: { title, tabs: { <tab>: [[...header], [...row], ...] } } }; access denied if missing
+  const external = opts.external || {}, triggers = [];
+  const openExt = (id) => { const f = external[id]; if (!f) throw new Error("You do not have permission to access the requested document."); const tabs = Object.keys(f.tabs).map(t => { const sh = new Sheet(t); f.tabs[t].forEach(r => sh.rows.push(r.slice())); return sh; });
+    return { getName: () => f.title, getSheets: () => tabs, getSheetByName: n => tabs.find(t => t.name === n) || null }; };
   const blob = (bytes, type) => ({ bytes: Buffer.from(bytes), getBytes() { return this.bytes; }, getDataAsString() { return this.bytes.toString("utf8"); } });
   const subjective = fs.readFileSync(path.join(ROOT, "data", "subjective.json"), "utf8");
   const ctx = {
     console, JSON, Math, Date, String, Number, Object, Array, Error, encodeURIComponent, Boolean,
-    SpreadsheetApp: { getActiveSpreadsheet: () => ss },
+    SpreadsheetApp: { getActiveSpreadsheet: () => ss, openById: openExt },
     PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] || null, setProperty: (k, v) => { props[k] = v; } }) },
     CacheService: { getScriptCache: () => ({ get: k => (cache[k] && cache[k].exp > Date.now() ? cache[k].v : null), put: (k, v, sec) => { cache[k] = { v, exp: Date.now() + (sec || 600) * 1000 }; } }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
-    ScriptApp: { getProjectTriggers: () => [], newTrigger: () => ({ timeBased: () => ({ everyMinutes: () => ({ create() {} }) }) }) },
+    ScriptApp: { getProjectTriggers: () => triggers.map(h => ({ getHandlerFunction: () => h })), newTrigger: (h) => ({ timeBased: () => ({ everyMinutes: () => ({ create() { triggers.push(h); } }), everyHours: () => ({ create() { triggers.push(h); } }) }) }) },
     ContentService: { MimeType: { JSON: "json" }, createTextOutput: s => ({ content: s, setMimeType() { return this; }, getContent() { return this.content; } }) },
     Utilities: {
       DigestAlgorithm: { SHA_256: "sha256" },
@@ -81,7 +86,7 @@ function makeContext(opts = {}) {
   if (!opts.skipSetup) ctx.setup();
   ctx.__props = props;
   ctx.__set = (k, v) => { if (k === "aiBusy") aiBusy = v; else props[k] = v; };
-  ctx.__sheets = sheets;
+  ctx.__sheets = sheets; ctx.__external = external; ctx.__triggers = triggers;
   return ctx;
 }
 
@@ -89,7 +94,15 @@ function call(ctx, body) { return JSON.parse(ctx.doPost({ postData: { contents: 
 
 if (require.main === module) {
   const port = +process.argv[2] || 8799;
-  const ctx = makeContext();
+  // two shared Google Sheets the e2e tests connect: a class list and a marks sheet (ids are fake)
+  const DEMO_EXTERNAL = {
+    "1ClassListDemoSheet000000000000000": { title: "NST 2027 class list", tabs: { "Section A": [["Sr", "Student Name", "Mail ID", "Batch", "Roll No"],
+      ["1", "Riya Desai", "riya.desai@newtonschool.co", "2027-A", "NST001"], ["2", "Kabir Rao", "kabir.rao@nst.rishihood.com", "2027-A", "NST002"],
+      ["3", "Isha Nair", "isha.nair@nst.rishihood.com", "2027-B", "NST003"], ["4", "Someone", "someone@gmail.com", "2027-B", "NST004"]] } },
+    "1MarksDemoSheet0000000000000000000": { title: "Mock test marks", tabs: { "Mock 1": [["Roll No", "Name", "SQL (40)", "Aptitude (30)", "Mock interview"],
+      ["NST001", "Riya Desai", "34", "22", "Good"], ["NST002", "Kabir Rao", "-2", "18", "Needs practice"], ["NST999", "Unknown", "10", "10", ""]] } },
+  };
+  const ctx = makeContext({ external: DEMO_EXTERNAL });
   // seed a roster so the UI can be tried immediately (first admin signs in; three students pre-approved)
   const adm = glogin(ctx, "omkar.gokhale@newtonschool.co", { name: "Omkar Gokhale" });
   call(ctx, { action: "rosterAdd", token: adm.token, rows: [{ email: "riya.desai@newtonschool.co", name: "Riya Desai", batch: "2027-A" }, { email: "arjun.mehta@newtonschool.co", name: "Arjun Mehta", batch: "2027-A" }, { email: "sana.khan@newtonschool.co", name: "Sana Khan", batch: "2027-B" }] });

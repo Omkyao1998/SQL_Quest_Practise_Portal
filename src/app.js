@@ -220,7 +220,7 @@ function tableHTML(cols, rows, max) {
 const SESSION_KEY = "sqlquest_session";
 let SESSION = null; try { SESSION = JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch (e) { }
 const BACKEND = () => String(CFG.BACKEND_URL || CFG.LEADERBOARD_URL || "");
-const READS = new Set(["ping", "me", "board", "mcqList", "myScenario", "overview", "student", "submissions", "adminSummary", "adminStudents", "facultyList", "signupList", "adminLog"]);
+const READS = new Set(["ping", "me", "board", "mcqList", "myScenario", "overview", "student", "submissions", "adminSummary", "adminStudents", "facultyList", "signupList", "adminLog", "importList", "importView"]);
 const READ_CACHE = {};
 let NET_BUSY = 0, NET_TIMER = null;
 function netBar(delta) {               // thin bar at the top while the server is working (only shows if a request takes > 0.25 s)
@@ -268,6 +268,7 @@ function go(hash) { if (location.hash === hash) route(); else location.hash = ha
 function applyExtras(x) {              // MCQs and scenario answers arrive with sign-in / refresh: no extra trips
   if (!x) return afterLogin();
   CUSTOM_MCQ = x.mcq || [];
+  SCORES = x.scores || [];
   if (x.subs) applyScenario(x.subs);
   return Promise.resolve();
 }
@@ -358,6 +359,7 @@ function endView(go) {
   if (go !== false) { location.hash = "#/admin/students?find=" + encodeURIComponent(roll); }
 }
 function logout() {
+  SCORES = [];
   if (VIEW) endView(false);
   clearTimeout(syncTimer);
   SESSION = null; PENDING = null; try { localStorage.removeItem(SESSION_KEY); } catch (e) { }
@@ -368,7 +370,7 @@ function logout() {
 
 // ---------- Google sign-in (Newton School accounts only) ----------
 const GOOGLE_CLIENT_ID = String(CFG.GOOGLE_CLIENT_ID || "");
-const NEWTON_DOMAIN = "newtonschool.co";
+const NEWTON_DOMAIN = "newtonschool.co", STUDENT_DOMAIN = "nst.rishihood.com";   // staff accounts / student accounts (students get in straight away)
 let PENDING = null;   // { email, name, rejected } after a sign-in that still waits for admin approval
 function loadGis() {
   if (window.google && google.accounts && google.accounts.id) return Promise.resolve(true);
@@ -385,6 +387,7 @@ async function onGoogleCredential(resp) {
   if ($("#gbtn")) $("#gbtn").classList.remove("busy");
   if (!j.ok) { if ($("#lg-err")) $("#lg-err").textContent = j.error || "Sign-in failed. Please try again."; return; }
   if (j.pending) { PENDING = Object.assign({ rejected: !!j.rejected }, j.profile); go("#/pending"); return; }
+  if (j.firstTime) setTimeout(() => toast("Welcome to SQL Quest, " + esc(String(j.profile.name || "").split(" ")[0]) + "! Start with Basics Camp.", "gold"), 400);
   PENDING = null;
   SESSION = { token: j.token, role: j.role, profile: j.profile };
   try { localStorage.setItem(SESSION_KEY, JSON.stringify(SESSION)); } catch (e) { }
@@ -399,15 +402,17 @@ function viewLogin() {
   document.body.classList.add("loggedout");
   main().innerHTML = `<div class="loginwrap"><div class="card loginbox">
     <a class="linkbtn small" href="#/welcome">← Back</a>
-    <div class="brand big">SQL <span>Quest</span></div><h2>Sign in</h2>
-    <p>SQL Quest is only for <b>Newton School</b>. Use your <b>@${NEWTON_DOMAIN}</b> Google account. Students, faculty and admins all use the same button.</p>
+    <h2>Sign in to SQL Quest</h2>
+    <p class="muted" style="margin:0">Use your college Google account. Everyone uses the same button.</p>
+    <div class="who"><div><span>🎓</span><span><b>Students</b>Sign in with your @${STUDENT_DOMAIN} account. You're in straight away.</span></div>
+      <div><span>👩‍🏫</span><span><b>Faculty and staff</b>Sign in with your @${NEWTON_DOMAIN} account. The first time, an admin approves you.</span></div></div>
     <div id="gbtn" class="gbtn">Loading Google sign-in…</div><div class="err" id="lg-err"></div>
-    <p class="small muted">First time here? After you sign in, an admin approves your account; until then you'll see a "waiting for approval" page. Google only shares your name and email with SQL Quest. <a href="privacy.html" target="_blank" rel="noopener">Privacy</a></p></div></div>`;
+    <p class="small muted">Google only shares your name and email with SQL Quest. <a href="privacy.html" target="_blank" rel="noopener">Privacy</a></p></div></div>`;
   if (!GOOGLE_CLIENT_ID) { $("#gbtn").innerHTML = `<div class="notice">Google sign-in isn't set up for this copy of the portal.</div>`; return; }
   loadGis().then(loaded => {
     if (!$("#gbtn")) return;
     if (!loaded || !(window.google && google.accounts && google.accounts.id)) { $("#gbtn").innerHTML = `<div class="notice">Couldn't load Google sign-in. Check your internet connection (some networks block accounts.google.com), then reload the page.</div>`; return; }
-    google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: onGoogleCredential, hd: NEWTON_DOMAIN, auto_select: false, cancel_on_tap_outside: true, context: "signin", ux_mode: "popup" });
+    google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: onGoogleCredential, auto_select: false, cancel_on_tap_outside: true, context: "signin", ux_mode: "popup" });
     $("#gbtn").innerHTML = "";
     google.accounts.id.renderButton($("#gbtn"), { theme: "filled_blue", size: "large", text: "signin_with", shape: "pill", logo_alignment: "left", width: 280 });
   });
@@ -416,9 +421,9 @@ function viewPending() {
   document.body.classList.add("loggedout");
   const p = PENDING || {};
   main().innerHTML = `<div class="loginwrap"><div class="card loginbox"><div class="brand big">SQL <span>Quest</span></div>
-    ${!p.email ? `<h2>Sign in first</h2><p>Please sign in with your Newton School Google account.</p>`
+    ${!p.email ? `<h2>Sign in first</h2><p>Please sign in with your college Google account.</p>`
       : p.rejected ? `<h2>Access not approved</h2><p>The request for <b>${esc(p.email)}</b> was not approved. If you think this is a mistake, please contact the SQL Quest admin.</p>`
-      : `<h2>⏳ Waiting for approval</h2><p>Thanks, <b>${esc(p.name || "")}</b>. Your Newton School account <b>${esc(p.email)}</b> is verified and your request has reached the admins.</p><p>You'll get in as soon as an admin approves you. Come back and sign in again later.</p>`}
+      : `<h2>⏳ Waiting for approval</h2><p>Thanks, <b>${esc(p.name || "")}</b>. Your account <b>${esc(p.email)}</b> is verified and your request has reached the admins.</p><p>You'll get in as soon as an admin approves you. Come back and sign in again later.</p>`}
     <div class="row gap wrap mt"><a class="btn primary" href="#/login">Sign in again</a><a class="btn" href="#/welcome">Start page</a></div></div></div>`;
 }
 
@@ -426,7 +431,7 @@ function accountModal() {
   if (isFaculty()) { location.hash = "#/f/team"; return; }  // faculty and admins
   const p = S.profile || {};
   openModal(`<h2>My account</h2><p><b>${esc(p.name)}</b><br><span class="muted">${esc(p.email || p.roll || "")}${p.rollNo ? " · Roll " + esc(p.rollNo) : ""} · Batch ${esc(p.batch || "-")}</span></p>
-    <p class="small muted">You sign in with your Newton School Google account, and your progress is saved to your class account, so you can continue on any device. To change your name, batch or roll number, ask the admin.</p>
+    <p class="small muted">You sign in with your college Google account, and your progress is saved to your class account, so you can continue on any device. To change your name, batch or roll number, ask the admin.</p>
     <div class="row gap mt"><button class="btn warn" id="ac-out">Sign out</button><button class="btn" id="ac-close">Close</button></div>`);
   $("#ac-close").onclick = closeModal;
   $("#ac-out").onclick = () => { if (syncTimer || S.pendingSync) LB.send(); closeModal(); logout(); };   // the last save finishes in the background
@@ -449,24 +454,26 @@ function viewWelcome() {
     ["👩‍🏫", "Faculty dashboard", online ? "Faculty track every student, see which questions the class is stuck on, review AI marks and add their own MCQs." : "Faculty tools switch on once the class backend is set up."],
   ];
   main().innerHTML = `<div class="welcome">
-  <section class="card whero"><div class="brand big">SQL <span>Quest</span></div>
-    <h1>Placement practice for data roles</h1>
-    <p>Practise the SQL, DBMS, Big Data and interview skills that companies test for <b>Data Analyst, Business Analyst, BI, Data Science and Data Engineering</b> roles, step by step and in a game-like way.</p>
-    <div class="row gap wrap mt">${signedIn
-      ? `<a class="btn primary big" href="${isAdmin() ? "#/admin" : isFaculty() ? "#/f/overview" : "#/home"}">Go to my dashboard →</a>`
-      : online ? `<a class="btn primary big" id="wl-signin" href="#/login">Sign in with your Newton School account</a>` : `<button class="btn primary big" id="wl-student">🎓 Start practising</button>`}</div>
-    ${online && !signedIn ? `<p class="small muted mt">For Newton School students, faculty and admins only. Sign in with your <b>@${NEWTON_DOMAIN}</b> Google account.</p>` : ""}
+  <section class="whero"><div class="wcap">
+    <h1>Practise SQL the way placement tests ask it</h1>
+    <p>${QS.length} interview-style SQL questions across ${WORLDS.length} worlds, plus MCQs, mock OAs and real interview experiences for <b>Data Analyst, Business Analyst, BI, Data Science and Data Engineering</b> roles. Earn XP, keep your streak and climb the class leaderboard.</p>
+    <div class="row gap wrap">${signedIn
+      ? `<a class="btn cta" href="${isAdmin() ? "#/admin" : isFaculty() ? "#/f/overview" : "#/home"}">Go to my dashboard</a>`
+      : online ? `<a class="btn cta" id="wl-signin" href="#/login">Sign in with Google</a>` : `<button class="btn cta" id="wl-student">🎓 Start practising</button>`}</div>
+    ${online && !signedIn ? `<p class="domains">Students: use your <b>@${STUDENT_DOMAIN}</b> account. Faculty: use your <b>@${NEWTON_DOMAIN}</b> account.</p>` : ""}
+    </div>${routeMap("wline")}
   </section>
+  <div class="wbody">
   <h2>What's inside</h2>
-  <div class="grid features">${feats.map(f => `<div class="card feat"><div class="ficon">${f[0]}</div><b>${esc(f[1])}</b><p class="small muted">${esc(f[2])}</p></div>`).join("")}</div>
+  <div class="grid features">${feats.map(f => `<div class="card feat"><div class="ficon">${f[0]}</div><div><b>${esc(f[1])}</b><p class="small muted">${esc(f[2])}</p></div></div>`).join("")}</div>
   <h2>How to get started</h2>
   <div class="grid2"><div class="card"><h3>🎓 Students</h3><ol>${online
-      ? `<li>Click <b>Sign in</b> and choose your <b>@${NEWTON_DOMAIN}</b> Google account.</li><li>The first time, your request goes to the admins. Once they approve you (or if they already added you), you're in.</li><li>Practise a little every day, earn XP and climb the leaderboard. Your progress is saved to your account on any device.</li>`
-      : `<li>Click <b>I'm a Student</b> and enter your name.</li><li>Start with World 1 in SQL Practice and work your way up.</li><li>Your progress is saved in this browser.</li>`}</ol></div>
+      ? `<li>Click <b>Sign in with Google</b> and choose your <b>@${STUDENT_DOMAIN}</b> account. You're in straight away.</li><li>Start with Basics Camp and follow the route. Each world builds on the one before.</li><li>Practise a little every day to keep your streak. Your progress is saved to your account on any device.</li>`
+      : `<li>Click <b>Start practising</b> and enter your name.</li><li>Start with Basics Camp and follow the route.</li><li>Your progress is saved in this browser.</li>`}</ol></div>
     <div class="card"><h3>👩‍🏫 Faculty & admins</h3><ol>${online
       ? `<li>Sign in with your <b>@${NEWTON_DOMAIN}</b> Google account. An admin approves you as faculty (or adds you in advance).</li><li>Track progress, find weak topics, review scenario marks and add your own MCQs.</li><li><b>Admins</b> also approve sign-up requests and manage student and faculty accounts.</li>`
       : `<li>Faculty logins need a one-time setup of the class backend (a Google Sheet, about 20 minutes).</li><li>After that, faculty can track every student and review AI marks.</li>`}</ol></div></div>
-  <p class="small muted mt">All practice data is fictional. Company names on questions show where a skill appears in job descriptions, not that the company asked that exact question.${online ? ` · <a href="privacy.html" target="_blank" rel="noopener">Privacy</a>` : ""}</p></div>`;
+  <p class="small muted mt">All practice data is fictional. Company names on questions show where a skill appears in job descriptions, not that the company asked that exact question.${online ? ` <a href="privacy.html" target="_blank" rel="noopener">Privacy</a>` : ""}</p></div></div>`;
   if ($("#wl-student")) $("#wl-student").onclick = () => profileModal(true);
 }
 function viewFacultyOff() {
@@ -478,14 +485,16 @@ function viewFacultyOff() {
 }
 // ---------- navigation ----------
 function renderNav() {
-  const stu = [["#/home", "🏠 My Dashboard"], ["#/list", "🧩 SQL Practice (100)"], ["#/mcq", "📘 MCQ Quiz"], ["#/scenario", "✍️ Scenario Questions"], ["#/learn", "📚 Big Data & DE"],
-    ["#/oa", "⏱ OA Simulator"], ["#/exp", "🗣 Interview Experiences"], ["#/sandbox", "🧪 Playground"], ["#/badges", "🏅 Badges"], ["#/board", "🏆 Leaderboard"], ["#/guide", "📄 Cheat sheet"], ["#/welcome", "ℹ️ About SQL Quest"]];
-  const fac = [["#/f/overview", "📋 Students"], ["#/f/questions", "📈 Question analytics"], ["#/f/review", "✅ Review answers"],
-    ["#/f/mcq", "➕ MCQ manager"], ["#/board", "🏆 Leaderboard"], ["#/f/team", "👤 My account"]];
-  const adm = [["#/admin", "🛡️ Admin home"], ["#/admin/signups", "📝 Sign-up requests"], ["#/admin/students", "🎓 Manage students"], ["#/admin/faculty", "👩‍🏫 Manage faculty"], ["#/admin/log", "🧾 Activity log"]];
-  const content = [["#/list", "🧩 SQL Practice"], ["#/mcq", "📘 MCQ Quiz"], ["#/scenario", "✍️ Scenario Questions"], ["#/learn", "📚 Big Data & DE"], ["#/exp", "🗣 Interview Experiences"], ["#/guide", "📄 Cheat sheet"], ["#/welcome", "ℹ️ About SQL Quest"]];
-  const link = ([h, t]) => `<a href="${h}">${t}</a>`;
-  $("#nav").innerHTML = (isFaculty() && !VIEW ? (isAdmin() ? `<div class="navhead">Admin</div>${adm.map(link).join("")}` : "") + `<div class="navhead">Faculty</div>${fac.map(link).join("")}<div class="navhead">Student content</div>${content.map(link).join("")}` : stu.map(link).join("")) +
+  const stu = [["Practise", [["#/home", "🏠", "Dashboard"], ["#/list", "🧩", "SQL practice", QS.length], ["#/mcq", "📘", "MCQ quiz"], ["#/scenario", "✍️", "Scenario questions"], ["#/oa", "⏱️", "Mock OA"], ["#/sandbox", "🧪", "Playground"]]],
+    ["Learn", [["#/learn", "📚", "Big Data & DE"], ["#/exp", "🗣️", "Interview experiences"], ["#/guide", "📄", "Cheat sheet"]]],
+    ["You", [["#/badges", "🏅", "Badges"], ["#/board", "🏆", "Leaderboard"], ["#/welcome", "ℹ️", "About SQL Quest"]]]];
+  const fac = [["#/f/overview", "📋", "Students"], ["#/f/questions", "📈", "Question analytics"], ["#/f/review", "✅", "Review answers"],
+    ["#/f/mcq", "➕", "MCQ manager"], ["#/f/import", "📥", "Import from Sheets"], ["#/board", "🏆", "Leaderboard"], ["#/f/team", "👤", "My account"]];
+  const adm = [["#/admin", "🛡️", "Admin home"], ["#/admin/signups", "📝", "Sign-up requests"], ["#/admin/students", "🎓", "Manage students"], ["#/admin/faculty", "👩‍🏫", "Manage faculty"], ["#/admin/log", "🧾", "Activity log"]];
+  const content = [["#/list", "🧩", "SQL practice"], ["#/mcq", "📘", "MCQ quiz"], ["#/scenario", "✍️", "Scenario questions"], ["#/learn", "📚", "Big Data & DE"], ["#/exp", "🗣️", "Interview experiences"], ["#/guide", "📄", "Cheat sheet"], ["#/welcome", "ℹ️", "About SQL Quest"]];
+  const link = ([h, i, t, n]) => `<a href="${h}"><i>${i}</i><span>${t}</span>${n ? `<em>${n}</em>` : ""}</a>`;
+  const group = (t, items) => `<div class="navhead">${t}</div>${items.map(link).join("")}`;
+  $("#nav").innerHTML = (isFaculty() && !VIEW ? (isAdmin() ? group("Admin", adm) : "") + group("Faculty", fac) + group("Student content", content) : stu.map(([t, items]) => group(t, items)).join("")) +
     `<div id="engine" class="${Engine && ENGINE_OK === true ? "ok" : ""}">${ENGINE_MSG}</div>`;
 }
 let ENGINE_OK = null, ENGINE_MSG = "Loading SQL engine…";
@@ -493,6 +502,7 @@ let ENGINE_OK = null, ENGINE_MSG = "Loading SQL engine…";
 // ---------- MCQ banks ----------
 const BANKS = { dbms: "DBMS & SQL", bigdata: "Big Data", de: "Data Engineering" };
 let CUSTOM_MCQ = [];
+let SCORES = [];   // marks the faculty imported from Google Sheets (only the ones shown to students)
 function allMcq() { return MCQS.concat(CUSTOM_MCQ.filter(m => m.active !== false).map(m => Object.assign({ custom: true }, m))); }
 function mcqById(id) { return allMcq().find(m => m.id === id); }
 function viewMCQ(params) {
@@ -629,17 +639,23 @@ async function dashExtras() {
   const host = $("#dash-extra"); if (!host) return;
   const banks = Object.keys(BANKS).map(b => { const all = allMcq().filter(x => x.bank === b), c = all.filter(x => S.mcq[x.id]).length; return { b, c, n: all.length }; });
   const sDone = Object.keys(S.scenario || {}).length, sAvg = sDone ? Math.round(10 * Object.values(S.scenario).reduce((a, b) => a + b, 0) / sDone) / 10 : 0;
-  host.innerHTML = `<h2>My progress</h2><div class="grid jd">
-    ${banks.map(x => `<a class="card jdc" href="#/mcq?bank=${x.b}"><div class="row between"><b>${BANKS[x.b]} MCQs</b><span>${x.c}/${x.n}</span></div><div class="minibar"><div style="width:${Math.round(100 * x.c / Math.max(1, x.n))}%"></div></div></a>`).join("")}
-    <a class="card jdc" href="#/scenario"><div class="row between"><b>Scenario answers</b><span>${sDone}/${SUBJ.length}</span></div><div class="minibar"><div style="width:${Math.round(100 * sDone / Math.max(1, SUBJ.length))}%"></div></div><div class="small muted">Average best score: ${sAvg}/10</div></a>
-    <a class="card jdc" href="#/learn"><div class="row between"><b>Lessons read</b><span>${Object.keys(S.lessonRead || {}).length}/${LEARN.lessons.length}</span></div><div class="minibar"><div style="width:${Math.round(100 * Object.keys(S.lessonRead || {}).length / Math.max(1, LEARN.lessons.length))}%"></div></div></a>
-  </div><div id="dash-board"></div>`;
+  const lr = Object.keys(S.lessonRead || {}).length;
+  const row = (href, name, sub, c, n) => { const pct = Math.round(100 * c / Math.max(1, n)); return `<a class="crow" href="${href}"><span>${name}<small>${sub}</small></span><span class="cbar"><i style="width:${pct}%"></i></span><b>${pct}%</b></a>`; };
+  const myScores = SCORES.length ? `<section class="panel" style="margin-bottom:18px"><h2>My scores</h2><p class="sub">Shared by your faculty.</p>${SCORES.map(sc => `<div class="scoreset"><div class="row between"><b>${esc(sc.name)}</b><span class="small muted">${sc.updated ? "updated " + ago(sc.updated) : ""}</span></div>
+    <div class="kv">${sc.items.map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(v === "" ? "-" : v)}</b></div>`).join("")}</div></div>`).join("")}</section>` : "";
+  host.innerHTML = myScores + `<div id="dash-board"></div><section class="panel"><h2>More practice</h2><p class="sub">MCQs, written answers and short lessons.</p>
+    ${banks.map(x => row(`#/mcq?bank=${x.b}`, BANKS[x.b] + " MCQs", `${x.c} of ${x.n} right`, x.c, x.n)).join("")}
+    ${row("#/scenario", "Scenario answers", `${sDone} of ${SUBJ.length} done${sDone ? `, average ${sAvg}/10` : ""}`, sDone, SUBJ.length)}
+    ${row("#/learn", "Lessons read", `${lr} of ${LEARN.lessons.length}`, lr, LEARN.lessons.length)}
+  </section>`;
   if (!isStudentOnline() && !VIEW) return;
   const j = await Api.read("board", {});
   if (!j.ok || !$("#dash-board")) return;
   const me = S.profile || {}, idx = j.rows.findIndex(r => r.name === me.name && String(me.roll || "").split("@")[0].endsWith(r.rollTail));
-  $("#dash-board").innerHTML = `<h2>Leaderboard <a class="small" href="#/board">see all →</a></h2><div class="card"><p>${idx >= 0 ? `You're <b>#${idx + 1}</b> of ${j.rows.length} students.` : "Solve a question to appear on the leaderboard."}</p>
-    <table class="lb"><tbody>${j.rows.slice(0, 5).map((r, k) => `<tr class="${k === idx ? "me" : ""}"><td>${["🥇", "🥈", "🥉"][k] || k + 1}</td><td>${esc(r.name)}</td><td class="muted">${esc(r.batch)}</td><td><b>${r.xp}</b> XP</td></tr>`).join("")}</tbody></table></div>`;
+  const top = j.rows.slice(0, 5).map((r, k) => ({ r, k })); if (idx >= 5) top.push({ r: j.rows[idx], k: idx });
+  $("#dash-board").innerHTML = `<section class="panel" style="margin-bottom:18px"><div class="row between"><h2>Leaderboard</h2><a class="small" href="#/board">See all</a></div>
+    <p class="sub">${idx >= 0 ? `You're <b>#${idx + 1}</b> of ${j.rows.length} students.` : "Solve a question to appear on the leaderboard."}</p>
+    <div class="lbmini">${top.map(({ r, k }) => `<div class="${k === idx ? "me" : ""}"><span>${["🥇", "🥈", "🥉"][k] || "#" + (k + 1)}</span><span>${esc(r.name)}</span><b>${r.xp} XP</b></div>`).join("")}</div></section>`;
 }
 
 // ---------- leaderboard ----------
@@ -654,6 +670,8 @@ async function viewBoard(params) {
   const j = await Api.read("board", { batch });
   if (!j.ok) { $("#lb-out").innerHTML = `<p>${esc(j.error)}</p>`; return; }
   const me = S.profile || {};
+  const pod = j.rows.slice(0, 3), order = [1, 0, 2].filter(k => pod[k]);
+  if (pod.length) $("#lb-out").insertAdjacentHTML("beforebegin", `<div class="podium">${order.map(k => `<div class="pod p${k + 1}"><div class="pav">${esc(initials(pod[k].name))}</div><div class="pname">${esc(pod[k].name)}</div><div class="pxp">${pod[k].xp} XP</div><div class="pstand">${k + 1}</div></div>`).join("")}</div>`);
   $("#lb-out").innerHTML = `<div class="tablewrap"><table class="lb"><thead><tr><th>#</th><th>Name</th><th>Batch</th><th>XP</th><th>Level</th><th>Solved</th><th>Hard</th><th>MCQ</th><th>Scenario avg</th><th>🔥</th><th>Best OA</th></tr></thead><tbody>
     ${j.rows.map((r, k) => `<tr class="${!isFaculty() && r.name === me.name && String(me.roll || "").split("@")[0].endsWith(r.rollTail) ? "me" : ""}"><td>${["🥇", "🥈", "🥉"][k] || k + 1}</td><td>${esc(r.name)}</td><td>${esc(r.batch)}</td><td><b>${r.xp}</b></td><td>${esc(r.level)}</td><td>${r.solved}</td><td>${r.hard}</td><td>${r.mcq}</td><td>${r.scenarioAvg || "-"}</td><td>${r.streak}</td><td>${r.oaBest}%</td></tr>`).join("")}</tbody></table></div>
     <div class="small muted">${j.rows.length} students · updated ${new Date().toLocaleTimeString()}</div>`;
@@ -708,6 +726,7 @@ async function viewFacStudent(roll) {
     <div class="row gap">${isAdmin() ? `<button class="btn small primary" id="fs-view">👁 View as student</button>` : ""}${isAdmin() ? `<button class="btn small warn" id="fs-dis">${j.profile.status === "disabled" ? "Enable account" : "Disable account"}</button>` : ""}</div></div>
   <div class="stats4"><div class="card"><b>${solvedIds.length}</b><span>SQL solved</span></div><div class="card"><b>${Object.keys(st.mcq).filter(k => st.mcq[k]).length}</b><span>MCQs correct</span></div>
     <div class="card"><b>${j.submissions.length}</b><span>scenario answers</span></div><div class="card"><b>${Object.keys(st.revealed || {}).length}</b><span>solutions seen</span></div><div class="card"><b>${(st.oa || []).length}</b><span>OA attempts</span></div></div>
+  ${(j.scores || []).length ? `<h2>Imported scores</h2><div class="grid2">${j.scores.map(sc => `<div class="card"><div class="row between"><b>${esc(sc.name)}</b>${sc.shown ? `<span class="chip good">shown to student</span>` : `<span class="chip">hidden from student</span>`}</div><div class="kv">${sc.items.map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(v === "" ? "-" : v)}</b></div>`).join("")}</div></div>`).join("")}</div>` : ""}
   <h2>SQL progress by world</h2><div class="grid jd">${WORLDS.map(w => { const qs = QS.filter(q => q.world === w.name), d = qs.filter(q => solved[q.id]).length; return `<div class="card"><b>${esc(w.name)}</b><div class="minibar"><div style="width:${Math.round(100 * d / qs.length)}%"></div></div><span class="small">${d}/${qs.length}</span></div>`; }).join("")}</div>
   <h2>MCQs</h2><p>${Object.keys(BANKS).map(b => `${BANKS[b]}: <b>${mcqC(b)}</b>/${allMcq().filter(m => m.bank === b).length}`).join(" · ")}</p>
   <h2>SQL questions attempted</h2><div class="tablewrap card"><table><thead><tr><th>Q</th><th>Title</th><th>Level</th><th>Status</th><th>Wrong tries</th><th>Hints</th><th>XP</th><th>Their query</th></tr></thead><tbody>
@@ -777,10 +796,201 @@ async function viewFacMCQ(params) {
     if (r.ok) setTimeout(() => { location.hash = "#/f/mcq?saved=" + Date.now(); }, 600);
   };
 }
+// ---------- import from Google Sheets (faculty + admin) ----------
+let IM = null;   // the sheet being connected: { kind, url, upload, title, tabs, tab, headers, sample, total, guess, book }
+const KIND_NAME = { students: "Students list", scores: "Scores" };
+async function viewFacImport() {
+  IM = null;
+  main().innerHTML = `<h1>📥 Import from Google Sheets</h1>
+    <p class="muted" style="max-width:760px">Connect a Google Sheet to add students or bring in marks, attendance and other scores. Connected sheets are read again every hour, and whenever you click <b>Sync now</b>, so you can keep editing the sheet as usual.</p>
+    <h2>Connected sheets</h2><div id="im-list">Loading…</div>
+    <h2>Connect a sheet</h2>
+    <div class="panel" id="im-new">
+      <h3 style="margin-top:0">1. What's in the sheet?</h3>
+      <div class="kinds">
+        <label class="kindc"><input type="radio" name="im-kind" value="students" checked><span><b>🎓 Students list</b><small>Email, plus name, batch and roll no if you have them. New students get accounts; existing ones are updated.</small></span></label>
+        <label class="kindc"><input type="radio" name="im-kind" value="scores"><span><b>📊 Scores</b><small>Test marks, attendance, interview ratings or any other columns. Matched to students by email or roll no.</small></span></label>
+      </div>
+      <h3>2. Where is it?</h3>
+      <div class="row gap wrap"><input id="im-url" class="grow" placeholder="Paste the Google Sheet link: https://docs.google.com/spreadsheets/d/…"><button class="btn primary" id="im-open">Open sheet</button></div>
+      <p class="small muted" id="im-help">Share the sheet with the SQL Quest owner account as a Viewer first. No link? <label class="linkbtn" style="display:inline">upload a file (.xlsx or .csv)<input type="file" id="im-file" accept=".csv,.xlsx,.xls" hidden></label> instead.</p>
+      <div class="err" id="im-err"></div>
+      <div id="im-step3"></div>
+    </div>`;
+  $("#im-open").onclick = imOpen;
+  $("#im-url").onkeydown = e => { if (e.key === "Enter") imOpen(); };
+  $("#im-file").onchange = e => imFile(e.target.files[0]);
+  main().querySelectorAll("input[name=im-kind]").forEach(r => r.onchange = () => { if (IM) { IM.kind = imKind(); imStep3(); } });
+  imList();
+}
+function imKind() { const r = main().querySelector("input[name=im-kind]:checked"); return r ? r.value : "students"; }
+async function imList(force) {
+  const j = force ? await Api.call("importList", {}, true) : await Api.read("importList", {});
+  const host = $("#im-list"); if (!host) return;
+  if (!j.ok) { host.innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
+  if (j.owner && $("#im-help")) $("#im-help").firstChild.textContent = `Share the sheet with ${j.owner} as a Viewer first (Share button in the sheet). No link? `;
+  host.innerHTML = j.rows.length ? `<div class="card tablewrap"><table><thead><tr><th>Name</th><th>Type</th><th>Source</th><th>Rows</th><th>Last read</th><th></th></tr></thead><tbody>${j.rows.map(r => `<tr>
+      <td><b>${esc(r.name)}</b>${r.kind === "scores" ? `<div class="small muted">${r.show ? "Students can see this" : "Hidden from students"}</div>` : ""}</td><td>${KIND_NAME[r.kind] || r.kind}</td>
+      <td>${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">Open sheet</a>${r.tab ? `<div class="small muted">${esc(r.tab)}</div>` : ""}` : `<span class="muted">Uploaded file</span>`}</td>
+      <td>${r.rows}${r.kind === "scores" ? `<div class="small muted">${r.matched} on SQL Quest</div>` : ""}</td><td class="small">${ago(r.lastSync)}<div class="muted">${esc(r.by)}</div></td>
+      <td class="nowrap">${r.url ? `<button class="btn small primary" data-sync="${r.id}">Sync now</button> ` : ""}${r.kind === "scores" ? `<a class="btn small" href="#/f/import?view=${r.id}">View</a> <button class="btn small" data-show="${r.id}" data-v="${r.show ? 0 : 1}">${r.show ? "Hide" : "Show"}</button> ` : ""}<button class="btn small warn" data-rm="${r.id}" data-n="${esc(r.name)}" data-k="${r.kind}">Remove</button></td></tr>`).join("")}</tbody></table></div>`
+    : `<p class="muted">Nothing connected yet. Connect your first sheet below.</p>`;
+  host.querySelectorAll("[data-sync]").forEach(b => b.onclick = async () => {
+    b.disabled = true; b.innerHTML = `<span class="spin"></span>Reading…`;
+    const r = await Api.call("importSync", { id: b.dataset.sync });
+    if (r.ok) toast("Synced: " + esc(r.summary), "good"); else toast(esc(r.error), "bad");
+    imList(true);
+  });
+  host.querySelectorAll("[data-show]").forEach(b => b.onclick = async () => {
+    const r = await Api.call("importUpdate", { id: b.dataset.show, show: b.dataset.v === "1" });
+    if (r.ok) toast(b.dataset.v === "1" ? "Students can now see these scores" : "Hidden from students", "good"); else toast(esc(r.error), "bad");
+    imList(true);
+  });
+  host.querySelectorAll("[data-rm]").forEach(b => b.onclick = () => {
+    openModal(`<h2>Remove “${esc(b.dataset.n)}”?</h2><p>${b.dataset.k === "scores" ? "Its scores are removed from SQL Quest and students stop seeing them. Your Google Sheet isn't changed." : "SQL Quest stops reading this sheet. Students already added stay. Your Google Sheet isn't changed."}</p>
+      <div class="row gap mt"><button class="btn warn" id="rm-yes">Remove</button><button class="btn" id="rm-no">Cancel</button></div>`);
+    $("#rm-no").onclick = closeModal;
+    $("#rm-yes").onclick = async () => { const r = await Api.call("importRemove", { id: b.dataset.rm }); closeModal(); if (r.ok) toast("Removed", "good"); else toast(esc(r.error), "bad"); imList(true); };
+  });
+}
+async function imOpen(tab) {
+  const url = $("#im-url").value.trim(); $("#im-err").textContent = "";
+  if (!url) { $("#im-err").textContent = "Paste the link of your Google Sheet first."; return; }
+  const b = $("#im-open"); b.disabled = true; b.innerHTML = `<span class="spin"></span>Opening…`;
+  const j = await Api.call("importPeek", { url, tab: typeof tab === "string" ? tab : "" });
+  b.disabled = false; b.textContent = "Open sheet";
+  if (!j.ok) { $("#im-err").textContent = j.error; $("#im-step3").innerHTML = ""; IM = null; return; }
+  IM = { kind: imKind(), url, upload: null, title: j.title, tabs: j.tabs, tab: j.tab, headers: j.headers, sample: j.sample, total: j.total, guess: j.guess };
+  imStep3();
+}
+function loadScript(src) { return new Promise((ok, bad) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = () => bad(new Error("Couldn't load the Excel reader. Check your internet, or save the file as .csv.")); document.head.appendChild(s); }); }
+function parseCSV(text) {                // handles quotes, commas and new lines inside quotes
+  const rows = []; let row = [], cell = "", q = false;
+  text = text.replace(/^﻿/, "");
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += c; }
+    else if (c === '"') q = true;
+    else if (c === ",") { row.push(cell); cell = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(cell); rows.push(row); row = []; cell = ""; }
+    else cell += c;
+  }
+  if (cell !== "" || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+function gridOf(rows) {                  // same rule as the server: header = first row with 2+ filled cells
+  let h = 0; while (h < rows.length && rows[h].filter(v => String(v).trim() !== "").length < 2) h++;
+  if (h >= rows.length) throw new Error("That sheet looks empty. It needs a header row (column titles) and rows under it.");
+  const headers = rows[h].map(x => String(x == null ? "" : x).trim());
+  const data = rows.slice(h + 1).filter(r => r.some(v => String(v == null ? "" : v).trim() !== "")).map(r => headers.map((_, j) => String(r[j] == null ? "" : r[j]).trim()));
+  return { headers, data };
+}
+async function imFile(file) {
+  if (!file) return; $("#im-err").textContent = ""; $("#im-url").value = "";
+  try {
+    let book;   // { tabName: rows[][] }
+    if (/\.csv$/i.test(file.name)) book = { [file.name.replace(/\.csv$/i, "")]: parseCSV(await file.text()) };
+    else {
+      if (!window.XLSX) await loadScript("https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js");
+      const wb = XLSX.read(await file.arrayBuffer(), { type: "array" }); book = {};
+      wb.SheetNames.forEach(n => book[n] = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: false, defval: "" }));
+    }
+    const tabs = Object.keys(book).filter(t => book[t].length);
+    if (!tabs.length) throw new Error("That file is empty.");
+    IM = { kind: imKind(), url: "", book, title: file.name, tabs, tab: tabs[0] };
+    imUseTab(tabs[0]);
+  } catch (e) { $("#im-err").textContent = e.message || String(e); IM = null; $("#im-step3").innerHTML = ""; }
+}
+function imUseTab(tab) {                 // uploaded file: switch tab locally
+  const g = gridOf(IM.book[tab]);
+  if (g.data.length > 5000) throw new Error("That's " + g.data.length + " rows. Import at most 5000 at a time.");
+  Object.assign(IM, { tab, upload: g, headers: g.headers, sample: g.data.slice(0, 6), total: g.data.length, guess: guessCols(g.headers) });
+  imStep3();
+}
+function guessCols(hs) {
+  const f = re => hs.find(h => re.test(h)) || "";
+  const email = f(/e-?mail|mail ?id/i), roll = f(/roll|enrol|enroll|reg(istration)?\.? ?(no|num|id)|student ?id|usn|prn/i);
+  return { email, name: f(/^(student|full|candidate)?\s*name$|name of|^name/i), batch: f(/batch|section|cohort|class|group|division/i), rollNo: roll, key: email ? "email" : roll ? "roll_no" : "email", keyCol: email || roll };
+}
+function imStep3() {
+  const g = IM.guess, hs = IM.headers, opt = (sel, none) => `${none ? `<option value="">${none}</option>` : ""}${hs.map(h => `<option ${h === sel ? "selected" : ""}>${esc(h)}</option>`).join("")}`;
+  const nameLike = /^(student|full|candidate)?\s*name$/i;
+  const preview = `<div class="tablewrap card" style="max-height:260px"><table><thead><tr>${hs.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${IM.sample.map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  $("#im-step3").innerHTML = `<h3>3. Check the columns</h3>
+    <div class="row gap wrap mb"><b>${esc(IM.title)}</b><span class="muted">${IM.total} rows</span>${IM.tabs.length > 1 ? `<label class="inline">Tab <select id="im-tab">${IM.tabs.map(t => `<option ${t === IM.tab ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></label>` : ""}</div>
+    ${preview}
+    ${IM.kind === "students" ? `<div class="mapgrid">
+      <label>Email<select id="im-email">${opt(g.email, "Choose a column (required)")}</select></label>
+      <label>Name<select id="im-name">${opt(g.name, "Not in this sheet")}</select></label>
+      <label>Batch<select id="im-batch">${opt(g.batch, "Not in this sheet")}</select></label>
+      <label>Roll no<select id="im-roll">${opt(g.rollNo, "Not in this sheet")}</select></label></div>
+      <p class="small muted">Only @${STUDENT_DOMAIN} and @${NEWTON_DOMAIN} emails are added. Students already on SQL Quest get their name, batch and roll no updated.</p>`
+    : `<div class="mapgrid">
+      <label>Name of these scores<input id="im-name2" value="${esc(IM.tab && IM.tab !== "Sheet1" ? IM.tab : IM.title.replace(/\.(csv|xlsx?)$/i, ""))}" maxlength="60"></label>
+      <label>Match students by<select id="im-key"><option value="email" ${g.key === "email" ? "selected" : ""}>Email</option><option value="roll_no" ${g.key === "roll_no" ? "selected" : ""}>Roll no</option></select></label>
+      <label>…using this column<select id="im-keycol">${opt(g.keyCol, "Choose a column")}</select></label></div>
+      <p class="small muted">Roll no matching uses the roll nos saved on SQL Quest, so import the students list (with roll nos) first.</p>
+      <div><b>Columns to bring in</b> <label class="inline small"><input type="checkbox" id="im-all"> All columns (columns added to the sheet later come in too)</label></div>
+      <div class="colpick">${hs.map(h => `<label class="inline"><input type="checkbox" class="im-col" value="${esc(h)}" ${h === g.keyCol || nameLike.test(h) ? "" : "checked"}> ${esc(h)}</label>`).join("")}</div>
+      <label class="inline mt"><input type="checkbox" id="im-show" checked> Show these scores to students on their dashboard</label>`}
+    ${IM.url ? `<div><label class="inline mt"><input type="checkbox" id="im-keep" checked> Keep this sheet connected (read again every hour and on Sync now)</label></div>` : `<p class="small muted mt">Uploaded files aren't kept connected. To update, upload the file again.</p>`}
+    <div class="row gap mt"><button class="btn primary" id="im-check">Check</button><button class="btn ghost" id="im-cancel">Cancel</button></div>
+    <div id="im-plan"></div>`;
+  if ($("#im-tab")) $("#im-tab").onchange = e => { try { IM.url ? imOpen(e.target.value) : imUseTab(e.target.value); } catch (x) { $("#im-err").textContent = x.message; } };
+  if ($("#im-all")) $("#im-all").onchange = e => main().querySelectorAll(".im-col").forEach(c => { c.disabled = e.target.checked; if (e.target.checked) c.checked = c.value !== $("#im-keycol").value; });
+  $("#im-cancel").onclick = () => { IM = null; $("#im-step3").innerHTML = ""; $("#im-url").value = ""; $("#im-file").value = ""; };
+  $("#im-check").onclick = () => imRun(true);
+}
+function imPayload() {
+  const p = { kind: IM.kind };
+  if (IM.url) { p.url = IM.url; p.tab = IM.tab; p.save = !$("#im-keep") || $("#im-keep").checked; }
+  else { p.headers = IM.upload.headers; p.data = IM.upload.data; }
+  if (IM.kind === "students") { p.name = IM.url ? IM.title + (IM.tabs.length > 1 ? " (" + IM.tab + ")" : "") : IM.title; p.map = { email: $("#im-email").value, name: $("#im-name").value, batch: $("#im-batch").value, rollNo: $("#im-roll").value }; }
+  else {
+    p.name = $("#im-name2").value.trim(); p.show = $("#im-show").checked;
+    p.map = { key: $("#im-key").value, keyCol: $("#im-keycol").value, allCols: $("#im-all").checked, cols: [...main().querySelectorAll(".im-col:checked")].map(c => c.value) };
+  }
+  return p;
+}
+async function imRun(dry) {
+  const btn = dry ? $("#im-check") : $("#im-go"); $("#im-err").textContent = "";
+  const p = imPayload(); if (dry) p.dryRun = true;
+  btn.disabled = true; const label = btn.textContent; btn.innerHTML = `<span class="spin"></span>${dry ? "Checking…" : "Importing…"}`;
+  const j = await Api.call("importRun", p);
+  btn.disabled = false; btn.textContent = label;
+  if (!j.ok) { $("#im-plan").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
+  const skipped = j.skipped || [], n = IM.kind === "students" ? j.add + j.update : j.students;
+  const head = IM.kind === "students"
+    ? `<b>${j.add}</b> new student${j.add === 1 ? "" : "s"}, <b>${j.update}</b> already on SQL Quest (details updated), <b>${j.skippedCount != null ? j.skippedCount : skipped.length}</b> skipped`
+    : `<b>${j.students}</b> student${j.students === 1 ? "" : "s"}: <b>${j.joined}</b> already on SQL Quest, <b>${j.later}</b> not signed in yet (they'll see their scores when they first sign in). <b>${j.skippedCount != null ? j.skippedCount : skipped.length}</b> row(s) skipped`;
+  const skipTable = skipped.length ? `<details class="mt" ${dry ? "open" : ""}><summary>Skipped rows</summary><div class="tablewrap" style="max-height:220px"><table><thead><tr><th>Sheet row</th><th>Email</th><th>Why</th></tr></thead><tbody>${skipped.slice(0, 100).map(x => `<tr><td>${x.row || ""}</td><td>${esc(x.email || "")}</td><td>${esc(x.reason)}</td></tr>`).join("")}</tbody></table></div></details>` : "";
+  if (dry) {
+    $("#im-plan").innerHTML = `<div class="planbox"><p style="margin:0">${head}.</p>${skipTable}
+      <div class="row gap mt">${n ? `<button class="btn cta" id="im-go">Import ${n} ${IM.kind === "students" ? "student" + (n === 1 ? "" : "s") : "row" + (n === 1 ? "" : "s")}</button>` : `<span class="muted">Nothing to import. Check the column choices above.</span>`}</div></div>`;
+    if ($("#im-go")) $("#im-go").onclick = () => imRun(false);
+  } else {
+    toast((IM.kind === "students" ? "Students imported: " : "Scores imported: ") + esc(j.summary), "good");
+    FAC.rows = null; IM = null;
+    $("#im-step3").innerHTML = `<div class="fb good">Done. ${head}.</div>${skipTable}`; $("#im-url").value = ""; $("#im-file").value = "";
+    imList(true);
+  }
+}
+async function viewImportDetail(id) {
+  main().innerHTML = `<a class="linkbtn" href="#/f/import">← Import from Google Sheets</a><div id="iv">Loading…</div>`;
+  const j = await Api.read("importView", { id });
+  if (!$("#iv")) return;
+  if (!j.ok) { $("#iv").innerHTML = `<div class="fb bad">${esc(j.error)}</div>`; return; }
+  const cols = j.columns, rows = j.rows.slice().sort((a, b) => String(a.batch).localeCompare(String(b.batch)) || String(a.name || a.email).localeCompare(String(b.name || b.email)));
+  $("#iv").innerHTML = `<div class="row between wrap"><h1>${esc(j.info.name)}</h1><div class="row gap"><span class="chip ${j.info.show ? "good" : ""}">${j.info.show ? "Students can see this" : "Hidden from students"}</span><button class="btn small" id="iv-csv">⬇ Export CSV</button></div></div>
+    <p class="muted small">${rows.length} students · last read ${ago(j.info.lastSync)}${j.info.url ? ` · <a href="${esc(j.info.url)}" target="_blank" rel="noopener">open the sheet</a>` : ""}</p>
+    <div class="card tablewrap"><table><thead><tr><th>Name</th><th>Batch</th>${cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr ${r.joined ? `class="click" data-roll="${esc(r.email)}"` : ""}><td>${r.joined ? esc(r.name) : `<span class="muted">${esc(r.email)}</span><div class="small muted">not signed in yet</div>`}</td><td>${esc(r.batch)}</td>${cols.map(c => `<td>${esc(r.values[c] == null ? "" : r.values[c])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  main().querySelectorAll("tr[data-roll]").forEach(tr => tr.onclick = () => location.hash = "#/f/student/" + encodeURIComponent(tr.dataset.roll));
+  $("#iv-csv").onclick = () => downloadCSV(j.info.name.replace(/[^\w-]+/g, "_") + ".csv", [["name", "email", "batch"].concat(cols)].concat(rows.map(r => [r.name, r.email, r.batch].concat(cols.map(c => r.values[c] == null ? "" : r.values[c])))));
+}
 async function viewFacTeam() {
   main().innerHTML = `<h1>👤 My account</h1>
   <div class="card"><p><b>${esc(SESSION.profile.name)}</b><br><span class="muted">${esc(SESSION.profile.email || SESSION.profile.username)} · ${isAdmin() ? "Admin" : "Faculty"}</span></p>
-    <p class="small muted">You sign in with your Newton School Google account, so there's no SQL Quest password to remember or reset.${isAdmin() ? " Faculty and admin accounts are managed in Manage faculty." : " To change your name or role, ask an admin."}</p>
+    <p class="small muted">You sign in with your college Google account, so there's no SQL Quest password to remember or reset.${isAdmin() ? " Faculty and admin accounts are managed in Manage faculty." : " To change your name or role, ask an admin."}</p>
     <button class="btn warn mt" id="ft-out">Sign out</button></div>`;
   $("#ft-out").onclick = () => logout();
 }
@@ -800,14 +1010,14 @@ async function viewAdminHome() {
     <div class="card"><b>${st.week}</b><span>active in last 7 days</span></div><a class="card" href="#/admin/faculty"><b>${fa.total}</b><span>faculty & admin accounts</span></a>
     <a class="card" href="#/f/review"><b>${sb.toReview + sb.pending + sb.errors}</b><span>scenario answers to review</span></a></div>
   <div class="grid2"><div class="card"><h3>Quick actions</h3><div class="row gap wrap"><a class="btn primary" href="#/admin/signups">📝 Review sign-ups${sg.pending ? " (" + sg.pending + ")" : ""}</a><a class="btn" href="#/admin/students?add=1">➕ Pre-approve students</a><a class="btn" href="#/admin/faculty?add=1">➕ Add faculty</a>
-    <a class="btn" href="#/f/overview">📋 Student progress</a><a class="btn" href="#/admin/log">🧾 Activity log</a></div>
+    <a class="btn" href="#/f/import">📥 Import from Google Sheets</a><a class="btn" href="#/f/overview">📋 Student progress</a><a class="btn" href="#/admin/log">🧾 Activity log</a></div>
     <p class="small muted mt">Batches: ${st.batches.length ? st.batches.map(b => `<span class="chip">${esc(b)}</span>`).join(" ") : "none yet"}</p></div>
   <div class="card"><h3>System check</h3><ul class="plain">
     ${chk(j.ai, "AI marking key " + (j.ai ? "is set (model " + esc(j.model) + ")" : "is missing"), "Add GEMINI_API_KEY in Apps Script → Project Settings → Script properties.")}
     ${chk(j.trigger, "Automatic re-marking every 5 minutes " + (j.trigger ? "is on" : "is off"), "Run the setup function once in Apps Script.")}
     ${chk(!sb.errors, sb.errors ? sb.errors + " answers failed AI marking" : "No AI marking errors", "Open Review answers and press Re-mark, or mark them yourself.")}
     ${chk(!sb.pending, sb.pending ? sb.pending + " answers waiting for AI marking" : "No answers waiting for AI", "They are retried every 5 minutes.")}
-    ${chk(true, "Sign-in is limited to verified @" + esc(j.domain || NEWTON_DOMAIN) + " Google accounts")}
+    ${chk(true, "Sign-in is limited to verified @" + esc(j.domain || NEWTON_DOMAIN) + " and @" + esc((j.studentDomains || [STUDENT_DOMAIN]).join(", @")) + " Google accounts. @" + esc((j.studentDomains || [STUDENT_DOMAIN]).join(", @")) + " accounts become students automatically")}
     ${chk(!sg.pending, sg.pending ? sg.pending + " sign-up request(s) waiting for approval" : "No sign-up requests waiting", "Open Sign-up requests to approve or reject them.")}
     ${chk(st.disabled === 0, st.disabled ? st.disabled + " student accounts are disabled" : "No disabled students")}
   </ul><p class="small muted">Server version ${esc(j.version)}. Keep the Google Sheet shared with no one but the owner: it holds everyone's names, emails and progress.</p></div></div>`;
@@ -815,7 +1025,7 @@ async function viewAdminHome() {
 async function viewAdminSignups(params) {
   const filt = params.get("status") || "pending";
   main().innerHTML = `<h1>📝 Sign-up requests</h1>${adminTabs("signups")}
-  <p class="muted">Everyone who signs in with a verified @${NEWTON_DOMAIN} Google account for the first time lands here. Nobody gets in until you approve them as a student (with a batch), faculty or admin.</p>
+  <p class="muted">Everyone who signs in with a verified @${NEWTON_DOMAIN} Google account for the first time lands here. Nobody gets in until you approve them as a student (with a batch), faculty or admin. (@${STUDENT_DOMAIN} students skip this: they're added to Manage students automatically.)</p>
   <div class="row gap wrap mb">${[["pending", "Waiting"], ["approved", "Approved"], ["rejected", "Rejected"], ["all", "All"]].map(([v, t]) => `<a class="tab ${v === filt ? "on" : ""}" href="#/admin/signups?status=${v}">${t}</a>`).join("")}</div>
   <div class="card"><div class="bulkbar row gap wrap" id="sg-bulk"></div><div id="sg-list">Loading…</div></div>`;
   let rows = [], sel = {};
@@ -867,8 +1077,8 @@ let ADM = { rows: null, sel: {}, lastBatch: "" };
 async function viewAdminStudents(params) {
   main().innerHTML = `<h1>🎓 Manage students</h1>${adminTabs("students")}
   <details class="card" id="as-addbox" ${params.get("add") ? "open" : ""}><summary><b>➕ Pre-approve students</b></summary>
-    <p class="small muted">Paste one student per line: <code>email, name, batch, roll no</code> (roll no is optional; you can copy the columns straight from Excel or Google Sheets). Only @${NEWTON_DOMAIN} emails are accepted. Pre-approved students skip the waiting step and get in the first time they sign in with Google. Existing students get their name, batch and roll no updated; progress is kept.</p>
-    <textarea id="as-in" rows="6" placeholder="riya.desai@${NEWTON_DOMAIN}, Riya Desai, 2027-A, NST2027001&#10;arjun.mehta@${NEWTON_DOMAIN}, Arjun Mehta, 2027-A"></textarea><button class="btn primary mt" id="as-add">Pre-approve</button><div id="as-msg"></div></details>
+    <p class="small muted">Paste one student per line: <code>email, name, batch, roll no</code> (roll no is optional; you can copy the columns straight from Excel or Google Sheets). Only @${STUDENT_DOMAIN} and @${NEWTON_DOMAIN} emails are accepted. @${STUDENT_DOMAIN} students are added automatically when they first sign in; use this to set their batch and roll no in advance. Pre-approved students skip the waiting step and get in the first time they sign in with Google. Existing students get their name, batch and roll no updated; progress is kept.</p>
+    <textarea id="as-in" rows="6" placeholder="riya.desai@${STUDENT_DOMAIN}, Riya Desai, 2027-A, NST2027001&#10;arjun.mehta@${STUDENT_DOMAIN}, Arjun Mehta, 2027-A"></textarea><button class="btn primary mt" id="as-add">Pre-approve</button><div id="as-msg"></div></details>
   <div class="card"><div class="filters"><select id="as-batch"><option value="">All batches</option></select><select id="as-st"><option value="">All statuses</option><option value="active">Active</option><option value="disabled">Disabled</option><option value="nopin">Never signed in</option></select>
     <input type="search" id="as-s" placeholder="Search name, email or roll no" value="${esc(params.get("find") || "")}"><button class="btn" id="as-csv">⬇ Export CSV</button></div>
     <div class="bulkbar row gap wrap" id="as-bulk"></div><div id="as-list">Loading…</div></div>`;
@@ -981,16 +1191,16 @@ function renderHeader() {
   $("#viewbar").innerHTML = VIEW ? `<span>👁 Viewing as <b>${esc(VIEW.name)}</b> (${esc(VIEW.roll)}${VIEW.batch ? " · " + esc(VIEW.batch) : ""}). This is exactly what they see. Read only: nothing you click here is saved.</span><button class="btn small" id="vb-exit">Exit student view</button>` : "";
   if (VIEW) $("#vb-exit").onclick = () => endView();
   if (isFaculty() && !VIEW) {
-    $("#hdr-stats").innerHTML = `<div class="lvl">${isAdmin() ? "🛡️ Admin" : "👩‍🏫 Faculty"}</div><button class="linkbtn" id="btn-profile">${esc(SESSION.profile.name || SESSION.profile.username)}</button><button class="btn small" id="btn-logout">Log out</button>`;
+    $("#hdr-stats").innerHTML = `<div class="lvl">${isAdmin() ? "🛡️ Admin" : "👩‍🏫 Faculty"}</div><button class="hme" id="btn-profile"><span class="ring" style="--p:100"><b>${esc(initials(SESSION.profile.name || SESSION.profile.username))}</b></span><span class="hname">${esc(SESSION.profile.name || SESSION.profile.username)}<small>${isAdmin() ? "Admin" : "Faculty"}</small></span></button><button class="btn small" id="btn-logout">Log out</button>`;
     $("#btn-profile").onclick = () => location.hash = "#/f/team"; $("#btn-logout").onclick = () => logout();
     markNav(); return;
   }
   const xp = totalXP(), lv = levelInfo(xp), st = streak();
+  const nm = (S.profile && S.profile.name) || "";
   $("#hdr-stats").innerHTML = `
-    <div class="lvl" title="Level ${lv.idx}">Lv ${lv.idx} · ${esc(lv.name)}</div>
-    <div class="xpbar" title="${lv.next ? (lv.next - xp) + " XP to " + lv.nextName : "Max level"}"><div style="width:${lv.pct}%"></div><span>${xp} XP</span></div>
-    <div class="streak" title="Daily streak">🔥 ${st}</div>
-    <button class="linkbtn" id="btn-profile">${esc((S.profile && S.profile.name) || "Set up profile")}</button>`;
+    <div class="hstreak ${st ? "" : "off"}" title="Daily streak: ${st} day${st === 1 ? "" : "s"}">🔥 ${st}</div>
+    <div class="hxp" title="${lv.next ? (lv.next - xp) + " XP to " + lv.nextName : "Max level"}"><div class="xpbar"><div style="width:${lv.pct}%"></div><span>${xp} XP</span></div></div>
+    <button class="hme" id="btn-profile" title="Level ${lv.idx}: ${esc(lv.name)}"><span class="ring" style="--p:${lv.pct}"><b>${lv.idx}</b></span><span class="hname">${esc(nm ? nm.split(" ")[0] : "Set up profile")}<small>${esc(lv.name)}</small></span></button>`;
   $("#btn-profile").onclick = () => VIEW ? toast("You're viewing a student's account (read only).") : isStudentOnline() ? accountModal() : profileModal();
   markNav();
 }
@@ -1034,35 +1244,56 @@ function openModal(html, locked) { $("#modal-body").innerHTML = html; $("#modal"
 function closeModal() { $("#modal").classList.remove("open"); }
 
 // ---------- views ----------
+const LINE = ["#E5484D", "#F5A50A", "#0F9F73", "#2F7FE0", "#8E4EC6", "#E2669A", "#0AA0B5", "#4C5BD4"];   // one "metro line" colour per world
+function wcolor(name) { const i = WORLDS.findIndex(w => w.name === name); return LINE[(i < 0 ? 0 : i) % LINE.length]; }
+function initials(n) { return String(n || "?").split(/[\s@.]+/).filter(Boolean).slice(0, 2).map(x => x[0].toUpperCase()).join(""); }
+function solvedToday() { const t = today(); return Object.values(S.solved).filter(x => x.ts && dayKey(x.ts) === t).length; }
+function dayKey(ts) { const d = new Date(ts); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
+function routeMap(cls) {     // the 8 worlds as stations on one line; the line fills in as worlds are cleared
+  const cur = WORLDS.findIndex(w => QS.some(q => q.world === w.name && !S.solved[q.id]));
+  return `<div class="${cls}">${WORLDS.map((w, i) => {
+    const qs = QS.filter(q => q.world === w.name), d = qs.filter(q => S.solved[q.id]).length, done = d === qs.length;
+    const prevDone = i > 0 && QS.filter(q => q.world === WORLDS[i - 1].name).every(q => S.solved[q.id]);
+    return `<a class="stn ${done ? "done" : i === cur ? "cur" : ""} ${prevDone ? "arrived" : ""}" style="--c:${LINE[i]};--pc:${LINE[(i + 7) % 8]}" href="#/list?world=${encodeURIComponent(w.name)}" title="${esc(w.desc)}">
+      ${i === cur && cls === "metro" ? `<span class="here">You are here</span>` : ""}<span class="sdot">${done ? "✓" : i + 1}</span><span class="sicon">${w.icon}</span><span class="sname">${esc(w.name)}</span>${cls === "metro" ? `<span class="scount">${d}/${qs.length}</span>` : ""}</a>`;
+  }).join("")}</div>`;
+}
 function viewHome() {
   const xp = totalXP(), lv = levelInfo(xp), n = solvedCount();
   const next = QS.find(q => !S.solved[q.id]);
   const companies = ["ZenStatement", "Tata CLiQ", "Upstox", "Swiggy", "Shadowfax", "Snabbit", "Grab", "Spinny"];
+  const first = (S.profile && S.profile.name || "there").split(" ")[0];
+  const GOAL = 3, td = solvedToday(), st = streak(), days = new Set(S.days);
+  const week = Array.from({ length: 7 }, (_, k) => { const d = new Date(); d.setDate(d.getDate() - 6 + k); const key = dayKey(d); return { key, on: days.has(key), lab: "SMTWTFS"[d.getDay()], today: k === 6 }; });
+  const note = td >= GOAL ? `<b>Goal done for today.</b> Anything more is bonus XP.` : st && !days.has(today()) ? `<b>Your ${st}-day streak ends tonight.</b> Solve one question to keep it.` : st ? `<b>${st}-day streak.</b> ${GOAL - td} more to hit today's goal.` : `Solve ${GOAL} questions today to start a streak.`;
   main().innerHTML = `
-  <section class="hero card">
-    <div><h1>Hi ${esc((S.profile && S.profile.name || "there").split(" ")[0])} 👋</h1>
-      <p>You are <b>Level ${lv.idx}: ${esc(lv.name)}</b>${lv.next ? `, <b>${lv.next - xp} XP</b> from <b>${esc(lv.nextName)}</b>` : ". Maximum level reached!"}</p>
-      <div class="bigbar"><div style="width:${lv.pct}%"></div></div>
-      <div class="row gap wrap mt">
-        ${next ? `<a class="btn primary" href="#/q/${next.id}">▶ Continue: Q${next.id} ${esc(next.title)}</a>` : `<span class="pill good">All 100 solved 🏆</span>`}
-        <a class="btn" href="#/oa">⏱ Take a mock OA</a><a class="btn" href="#/scenario">✍️ Scenario questions</a></div></div>
-    <div class="stats">
-      <div><b>${n}</b><span>/100 SQL solved</span></div><div><b>${mcqCorrect()}</b><span>/${allMcq().length} MCQs</span></div>
-      <div><b>🔥 ${streak()}</b><span>day streak</span></div><div><b>${Object.keys(S.badges).length}</b><span>badges</span></div></div>
+  <section class="dhero">
+    <div class="dh-main">
+      <p class="dh-hi">Hi ${esc(first)} 👋</p>
+      <p class="dh-lv">Level ${lv.idx}, <b>${esc(lv.name)}</b>. ${lv.next ? `${lv.next - xp} XP to ${esc(lv.nextName)}.` : "Top level reached."}</p>
+      <div class="lvbar"><div style="width:${lv.pct}%"></div></div>
+      ${next ? `<div class="nextup"><div><small>Next up in ${esc(next.world)}</small><b>Q${next.id}. ${esc(next.title)}</b><span>${DIFF_NAME[next.diff]}, ${BASE_XP[next.diff]} XP</span></div><a class="btn cta" href="#/q/${next.id}">▶ Continue</a></div>`
+        : `<div class="nextup"><div><small>All ${QS.length} SQL questions</small><b>Solved. Brilliant work 🏆</b><span>Try a mock OA to stay sharp.</span></div><a class="btn cta" href="#/oa">Take a mock OA</a></div>`}
+      <div class="dh-links"><a class="btn onink" href="#/oa">⏱️ Mock OA</a><a class="btn onink" href="#/mcq">📘 MCQ quiz</a><a class="btn onink" href="#/scenario">✍️ Scenario questions</a></div>
+    </div>
+    <aside class="dh-today"><h3>Today</h3>
+      <div class="goal" title="${td} of ${GOAL} questions solved today">${Array.from({ length: GOAL }, (_, k) => `<i class="${k < td ? "on" : ""}">${k < td ? "✓" : ""}</i>`).join("")}</div>
+      <p class="dh-note">${note}</p>
+      <div class="week" style="margin-top:auto">${week.map(w => `<div class="${w.today ? "today" : ""}">${w.lab}<span class="${w.on ? "on" : ""}">${w.on ? "🔥" : ""}</span></div>`).join("")}</div>
+      <p class="dh-note">Best streak: <b>${bestStreak()} day${bestStreak() === 1 ? "" : "s"}</b></p>
+    </aside>
   </section>
-  <h2>Worlds <span class="muted small">Work top to bottom. Each world builds on the previous one.</span></h2>
-  <div class="grid worlds">${WORLDS.map((w, i) => {
-    const qs = QS.filter(q => q.world === w.name), d = qs.filter(q => S.solved[q.id]).length;
-    return `<a class="card world" href="#/list?world=${encodeURIComponent(w.name)}"><div class="wicon">${w.icon}</div>
-      <div class="wname">${i + 1}. ${esc(w.name)}</div><div class="muted small">${esc(w.desc)}</div>
-      <div class="minibar"><div style="width:${Math.round(100 * d / qs.length)}%"></div></div><div class="small">${d}/${qs.length} solved</div></a>`;
-  }).join("")}</div>
-  <h2>JD readiness <span class="muted small">Share of practice questions solved whose skill appears in that company's JD (from your placement cell's JD bank)</span></h2>
-  <div class="grid jd">${companies.map(c => {
-    const qs = jdQs(c), d = qs.filter(q => S.solved[q.id]).length, pct = Math.round(100 * d / qs.length);
-    return `<a class="card jdc" href="#/list?jd=${encodeURIComponent(c)}"><div class="row between"><b>${esc(c)}</b><span>${pct}%</span></div>
-      <div class="minibar ${pct >= 80 ? "good" : ""}"><div style="width:${pct}%"></div></div><div class="small muted">${d}/${qs.length} questions</div></a>`;
-  }).join("")}</div><div id="dash-extra"></div>`;
+  <div class="kpis"><div><b>${n}</b>of ${QS.length} SQL solved</div><div><b>${mcqCorrect()}</b>MCQs right</div><div><b>${Object.keys(S.badges).length}</b>badges</div><div><b>${oaBest()}%</b>best mock OA</div></div>
+  <div class="sechead"><h2>Your route</h2><p>Eight worlds, from basics to data science. Each one builds on the last.</p></div>
+  ${routeMap("metro")}
+  <div class="dgrid mt">
+    <section class="panel"><h2>Company readiness</h2><p class="sub">How much of the SQL in each company's JD you've practised.</p>
+    ${companies.map(c => {
+      const qs = jdQs(c), d = qs.filter(q => S.solved[q.id]).length, pct = Math.round(100 * d / qs.length);
+      return `<a class="crow" href="#/list?jd=${encodeURIComponent(c)}"><span>${esc(c)}<small>${d}/${qs.length} questions</small></span><span class="cbar ${pct >= 80 ? "good" : ""}"><i style="width:${pct}%"></i></span><b>${pct}%</b></a>`;
+    }).join("")}</section>
+    <div id="dash-extra"></div>
+  </div>`;
   dashExtras();
 }
 
@@ -1073,15 +1304,17 @@ function viewList(params) {
   const list = QS.filter(q => (!f.world || q.world === f.world) && (!f.diff || q.diff === f.diff) && (!f.jd || q.jd.includes(f.jd)) && (!f.role || q.roles.includes(f.role)) &&
     (!f.status || (f.status === "solved" ? S.solved[q.id] : f.status === "todo" ? !S.solved[q.id] : (S.attempts[q.id] && !S.solved[q.id]))) &&
     (!f.s || (q.title + " " + q.prompt + " " + q.tables.join(" ")).toLowerCase().includes(f.s.toLowerCase())));
-  main().innerHTML = `<h1>Practice questions</h1>
+  const solvedN = solvedCount();
+  main().innerHTML = `<div class="lhead"><div><h1>SQL practice</h1><div class="muted small">${list.length === QS.length ? `${QS.length} questions in ${WORLDS.length} worlds` : `Showing ${list.length} of ${QS.length} questions`}</div></div>
+    <div class="lprog"><div class="row between small"><b>${solvedN} solved</b><span class="muted">${QS.length - solvedN} to go</span></div><div class="minibar good"><div style="width:${Math.round(100 * solvedN / QS.length)}%"></div></div></div></div>
     <div class="filters">${opt("world", WORLDS.map(w => w.name), ["All worlds"])}${opt("diff", ["E", "M", "H"], ["All levels", "Easy", "Medium", "Hard"])}
     ${opt("jd", jds, ["Any company JD"])}${opt("role", ["DA", "BA", "BI", "DS", "DE"], ["Any role", "Data Analyst", "Business Analyst", "BI Analyst", "Data Scientist", "Data Engineer"])}
     ${opt("status", ["todo", "tried", "solved"], ["Any status", "Not solved", "Tried, not solved", "Solved"])}
     <input type="search" data-f="s" placeholder="Search…" value="${esc(f.s)}"></div>
-    <div class="muted small">${list.length} question(s)</div>
-    <div class="qlist">${list.map(q => {
+    <div class="qlist ${f.world ? "" : "grouped"}">${list.length ? "" : `<p class="muted" style="padding:16px">No questions match these filters.</p>`}${list.map((q, k) => {
       const s = S.solved[q.id], tried = S.attempts[q.id] && !s;
-      return `<a class="qrow" href="#/q/${q.id}"><span class="status ${s ? (s.revealed ? "rev" : "ok") : tried ? "tried" : ""}">${s ? (s.revealed ? "👁" : "✔") : tried ? "…" : ""}</span>
+      const head = !f.world && (k === 0 || list[k - 1].world !== q.world) ? (() => { const wq = list.filter(x => x.world === q.world); return `<div class="wsec" style="--c:${wcolor(q.world)}"><i></i>${esc(q.world)}<span>${wq.filter(x => S.solved[x.id]).length}/${wq.length} solved</span></div>`; })() : "";
+      return head + `<a class="qrow" style="--c:${wcolor(q.world)}" href="#/q/${q.id}"><span class="status ${s ? (s.revealed ? "rev" : "ok") : tried ? "tried" : ""}">${s ? (s.revealed ? "👁" : "✔") : tried ? "…" : ""}</span>
       <span class="qid">Q${q.id}</span><span class="qt">${esc(q.title)}</span><span class="chip d${q.diff}">${DIFF_NAME[q.diff]}</span>
       <span class="qworld small muted">${esc(q.world)}</span><span class="qjd small">${q.jd.slice(0, 3).map(esc).join(" · ")}</span>
       <span class="qxp small">${s ? "+" + s.xp + " XP" : BASE_XP[q.diff] + " XP"}</span></a>`;
@@ -1228,7 +1461,7 @@ function celebrate(xp, perfect) {
   const c = document.createElement("div"); c.className = "celebrate";
   c.innerHTML = `<div>${perfect ? "🎯 Perfect solve!" : "🎉 Solved!"}<b>+${xp} XP</b></div>`;
   document.body.appendChild(c);
-  for (let i = 0; i < 24; i++) { const s = document.createElement("i"); s.style.left = (Math.random() * 100) + "%"; s.style.animationDelay = (Math.random() * 0.4) + "s"; s.style.background = ["#6c5ce7", "#00b894", "#fdcb6e", "#e17055", "#0984e3"][i % 5]; c.appendChild(s); }
+  for (let i = 0; i < 24; i++) { const s = document.createElement("i"); s.style.left = (Math.random() * 100) + "%"; s.style.animationDelay = (Math.random() * 0.4) + "s"; s.style.background = LINE[i % LINE.length]; c.appendChild(s); }
   setTimeout(() => c.remove(), 1800);
 }
 
@@ -1408,6 +1641,7 @@ function route() {
     else if (v === "review") viewFacReview(params);
     else if (v === "mcq") viewFacMCQ(params);
     else if (v === "team") viewFacTeam();
+    else if (v === "import") params.get("view") ? viewImportDetail(params.get("view")) : viewFacImport();
     else viewFacOverview(params);
   }
   else if (parts[0] === "scenario") parts[1] ? viewScenario(parts[1]) : viewScenarioList();

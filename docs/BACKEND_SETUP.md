@@ -2,7 +2,10 @@
 
 The portal itself stays on GitHub Pages. Sign-in, saved progress, the faculty and admin pages and scenario marking run on a small **Google Apps Script** attached to a **Google Sheet** that you own. It's free.
 
-**Who can get in:** only people with a **@newtonschool.co** Google account. Google confirms the account is real and belongs to Newton School's Google Workspace; the server checks that on every sign-in. Nobody types a password or PIN.
+**Who can get in:** only people with a **@nst.rishihood.com** or **@newtonschool.co** Google account. Google confirms the account is real and belongs to a Google Workspace; the server checks that on every sign-in. Nobody types a password or PIN.
+
+- **@nst.rishihood.com** (students): added to the Students tab automatically at their first sign-in. No approval step. An admin can still set their batch and roll no, or Disable them.
+- **@newtonschool.co** (faculty and staff): the first sign-in waits in Sign-up requests until an admin approves it as student, faculty or admin.
 
 **How people join:**
 1. Someone clicks **Sign in with Google** and picks their Newton account.
@@ -27,7 +30,8 @@ You need: a Google account to own the Sheet (a personal Gmail works best, see Tr
 2. Delete everything in `Code.gs` and paste the whole of [`backend/Code.gs`](../backend/Code.gs).
 3. At the top, check:
    ```js
-   const ALLOWED_DOMAIN = "newtonschool.co";
+   const ALLOWED_DOMAIN = "newtonschool.co";      // needs admin approval
+   const STUDENT_DOMAINS = ["nst.rishihood.com"]; // become students automatically
    const GOOGLE_CLIENT_ID = "…apps.googleusercontent.com";
    const FIRST_ADMINS = ["omkar.gokhale@newtonschool.co"];
    ```
@@ -47,7 +51,7 @@ Setup creates the tabs **Students, Faculty, Signups, Submissions, CustomMCQ, Log
 
 **Deploy → New deployment → Web app** · Execute as: **Me** · Who has access: **Anyone** → **Deploy**, and copy the URL ending in `/exec`.
 
-"Anyone" only means browsers can reach the script. Every request still needs a signed session that the server issues only after a verified @newtonschool.co Google sign-in and an admin approval.
+"Anyone" only means browsers can reach the script. Every request still needs a signed session that the server issues only after a verified Google sign-in from an allowed domain (plus an admin approval for @newtonschool.co accounts).
 
 ## Step 5: Connect the portal (1 min)
 
@@ -78,13 +82,32 @@ Open the portal, click **Sign in with your Newton School account** and use the F
 
 The Google Sheet is the raw data (emails are in the first column). You can sort or filter it, but don't rename the tabs or the header row.
 
+## Import from Google Sheets
+
+Faculty and admins: **Import from Sheets** in the menu.
+
+1. **Pick what's in the sheet.**
+   - **Students list:** an email column, plus name, batch and roll no if you have them. New students get accounts. Students already on SQL Quest get their details updated.
+   - **Scores:** any columns, such as test marks, attendance or mock-interview ratings. Rows are matched to students by email or by roll no. To match by roll no, import the students list (with roll nos) first.
+2. **Share the sheet** with the script's Google account (`OWNER_EMAIL` at the top of Code.gs, currently omkar1998.skg@gmail.com) as a **Viewer**. Then paste its link and click **Open sheet**.
+   - No link, or your Workspace blocks sharing outside the organisation? Use **upload a file (.xlsx or .csv)** instead.
+   - An .xlsx stored in Drive must first be opened and saved as a Google Sheet (File > Save as Google Sheets).
+3. **Check the guessed columns.** Click **Check** to see what will happen. Nothing changes yet, and skipped rows are listed with the reason. Then click **Import**.
+
+**What happens after the import:**
+- Connected sheets are read again **every hour**, and whenever you click **Sync now**, so you can keep editing the sheet. Uploaded files aren't kept connected; upload the file again to update them.
+- **Show/Hide** decides whether students see a scores import on their dashboard. Faculty always see it on the student's page and under **View**.
+- **Remove** disconnects the sheet. A scores import's scores are removed from SQL Quest; students added from a list stay. Your sheet itself is never changed.
+- Scores for students who haven't signed in yet are kept. They see them at their first sign-in.
+- Two new tabs hold the data: **Imports** (one row per connected sheet) and **Scores** (one row per student per scores import).
+
 ## Updating the script later
 
 Paste the new `Code.gs`, Save, then **Deploy → Manage deployments → ✏ Edit → Version: New version → Deploy**. The URL stays the same.
 
 ## Troubleshooting
 
-- **"SQL Quest is only for Newton School"**: the person signed in with a personal Gmail or another domain. They must pick their @newtonschool.co account in Google's account chooser.
+- **"SQL Quest is only for Newton School"**: the person signed in with a personal Gmail or another domain. They must pick their @nst.rishihood.com (students) or @newtonschool.co (staff) account in Google's account chooser.
 - **"Access blocked" from Google when a Newton user signs in**: the Newton Google Workspace admin may restrict third-party sign-in apps. Ask them to allow the "SQL Quest" app (it only asks for name and email).
 - **"Who has access" doesn't offer "Anyone"**: common on college Workspace accounts. Own the Sheet and script with a personal Gmail instead (that's how the live portal runs).
 - **Someone was deleted and signs in again**: they land in Sign-up requests as pending again.

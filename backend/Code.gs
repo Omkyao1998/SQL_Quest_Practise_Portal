@@ -1,7 +1,8 @@
 /**
  * SQL Quest backend: Google Apps Script + Google Sheet.
- * Newton School only: everyone signs in with Google, and only verified @newtonschool.co accounts get through.
- * First sign-in = a "pending" row in the Signups tab; an admin approves it as student, faculty or admin.
+ * Newton School only: everyone signs in with Google. Only verified @newtonschool.co and @nst.rishihood.com accounts get through.
+ * @nst.rishihood.com = students: added to the Students tab automatically at their first sign-in.
+ * @newtonschool.co first sign-in = a "pending" row in the Signups tab; an admin approves it as student, faculty or admin.
  * Also: progress sync, leaderboard, scenario-answer grading (Gemini) and faculty/admin tools.
  *
  * ONE-TIME SETUP (see docs/BACKEND_SETUP.md):
@@ -12,15 +13,17 @@
  *  5. Deploy → New deployment → Web app → Execute as: Me, Who has access: Anyone → copy the /exec URL.
  */
 
-const ALLOWED_DOMAIN = "newtonschool.co";      // only Google Workspace accounts of this domain can sign in
+const ALLOWED_DOMAIN = "newtonschool.co";      // staff domain: first sign-in waits for an admin to approve it
+const STUDENT_DOMAINS = ["nst.rishihood.com"]; // student domains: signed in as a student automatically (no approval needed)
 const GOOGLE_CLIENT_ID = "819857027371-fk801fmhmn3s0bhqs472envv37irn656.apps.googleusercontent.com";   // public ID of the "Sign in with Google" client
 const FIRST_ADMINS = ["omkar.gokhale@newtonschool.co"];   // become admin automatically while there is no active admin
 const PORTAL_URL = "https://omkyao1998.github.io/SQL_Quest_Practise_Portal/";            // scenario questions + rubrics are read from here
 const MAX_ATTEMPTS = 3;                       // scenario submissions per question per student
 const TOKEN_DAYS = 14;
-const VERSION = "3.1";
+const VERSION = "3.3";
+const OWNER_EMAIL = "omkar1998.skg@gmail.com";   // the Google account this script runs as: faculty share sheets with it so SQL Quest can read them
 
-// Internal field names. In code a student's id is still called "roll"; it holds their @newtonschool.co email.
+// Internal field names. In code a student's id is still called "roll"; it holds their email.
 const SHEETS = {
   Students: ["roll", "name", "batch", "roll_no", "status", "created", "last_active", "xp", "level", "solved", "easy", "medium", "hard",
     "mcq", "scenario_avg", "scenario_done", "streak", "badges", "oa_best", "hints", "revealed", "exp_read", "qsum", "state"],
@@ -30,6 +33,8 @@ const SHEETS = {
     "final_score", "faculty_score", "faculty_comment", "graded_by", "graded_at"],
   CustomMCQ: ["id", "bank", "topic", "q", "a", "b", "c", "d", "ans", "explain", "active", "author", "ts"],
   Log: ["ts", "roll", "type", "detail"],
+  Imports: ["id", "name", "kind", "url", "tab", "map", "show", "rows", "matched", "last_sync", "by", "created", "note"],   // Google Sheets connected by faculty
+  Scores: ["email", "import_id", "data", "updated"],   // one row per student per scores import; data = {column title: value}
 };
 // Column titles people see in the Sheet (where they differ from the field names).
 const LABELS = { Students: { roll: "email" }, Faculty: { username: "email" }, Submissions: { roll: "student_email" }, Log: { roll: "who" } };
@@ -80,6 +85,14 @@ const ACTIONS = {
       return { ok: true, role: "student", token: token_(email, "student"), profile: { roll: email, email, name: s.obj.name || g.name, batch: s.obj.batch, rollNo: s.obj.roll_no },
         state: readState_(s.obj.state), extras: extras_("student", email) };
     }
+    if (isAutoStudent_(email)) return withLock_(() => {   // student domain: create the student account on first sign-in
+      let x = rowByKey_("Students", email);
+      if (!x) { table_("Students").append({ roll: email, name: g.name, batch: "", roll_no: "", status: "active", created: new Date(), last_active: new Date() });
+        log_(email, "signup", "auto student: " + g.name); bumpBoard_(); x = rowByKey_("Students", email); }
+      else if (x.obj.status === "disabled") throw new Error("Your account is disabled. Please contact your faculty.");
+      return { ok: true, role: "student", firstTime: true, token: token_(email, "student"), profile: { roll: email, email, name: x.obj.name || g.name, batch: x.obj.batch, rollNo: x.obj.roll_no },
+        state: readState_(x.obj.state), extras: extras_("student", email) };
+    });
     return withLock_(() => {
       const su = table_("Signups"); let r = su.find("email", email);
       if (!r) { r = su.append({ email, name: g.name, requested: new Date(), status: "pending" }); log_(email, "signup", g.name); }
@@ -188,7 +201,7 @@ const ACTIONS = {
     auth_(d.token, "faculty");
     const x = rowByKey_("Students", normId_(d.roll)), r = x && x.obj; if (!r) throw new Error("Student not found");
     return { ok: true, profile: { roll: r.roll, email: r.roll, name: r.name, batch: r.batch, status: r.status, rollNo: r.roll_no }, state: readState_(r.state),
-      submissions: table_("Submissions").all().filter(x => x.roll === r.roll).map(subOut_),
+      submissions: table_("Submissions").all().filter(x => x.roll === r.roll).map(subOut_), scores: scoresFor_(r.roll, true),
       log: table_("Log").all().filter(x => x.roll === r.roll).slice(-60).map(x => ({ ts: x.ts, type: x.type, detail: x.detail })) };
   },
   submissions(d) {
@@ -218,20 +231,76 @@ const ACTIONS = {
     const a = auth_(d.token, "admin");
     const rows = (d.rows || []).map(x => Object.assign({}, x, { email: normId_(x.email || x.roll) })).filter(x => x.email);
     if (!rows.length) throw new Error("No valid rows. Use: email, name, batch");
-    const bad = rows.filter(x => !isNewtonEmail_(x.email)).map(x => x.email);
-    if (bad.length) throw new Error("Only @" + ALLOWED_DOMAIN + " emails can be added. Check: " + bad.slice(0, 5).join(", "));
+    const bad = rows.filter(x => !isAllowedEmail_(x.email)).map(x => x.email);
+    if (bad.length) throw new Error("Only " + domainsText_() + " emails can be added. Check: " + bad.slice(0, 5).join(", "));
     return withLock_(() => {
-      const t = table_("Students"), fac = table_("Faculty"), su = table_("Signups"); let added = 0, updated = 0; const skipped = [];
-      rows.forEach(x => {
-        if (fac.find("username", x.email)) { skipped.push(x.email); return; }
-        const cur = t.find("roll", x.email);
-        if (cur) { t.update(cur, { name: clean_(x.name || cur.name, 60), batch: clean_(x.batch || cur.batch, 30), roll_no: clean_(x.rollNo || cur.roll_no, 30) }); updated++; }
-        else { t.append({ roll: x.email, name: clean_(x.name || x.email.split("@")[0], 60), batch: clean_(x.batch || "", 30), roll_no: clean_(x.rollNo || "", 30), status: "active", created: new Date() }); added++; }
-        const p = su.find("email", x.email); if (p && p.status !== "approved") su.update(p, { status: "approved", decision: "student", decided_by: a.u, decided_at: new Date() });
-      });
-      bumpBoard_(); log_(a.u, "admin", "students added/pre-approved: " + added + " added, " + updated + " updated" + (skipped.length ? ", skipped (faculty): " + skipped.join(", ") : ""));
-      return { ok: true, added, updated, skipped };
+      const r = addStudents_(rows, a.u, false);
+      log_(a.u, "admin", "students added/pre-approved: " + r.added + " added, " + r.updated + " updated" + (r.skipped.length ? ", skipped (faculty): " + r.skipped.map(x => x.email).join(", ") : ""));
+      return { ok: true, added: r.added, updated: r.updated, skipped: r.skipped.map(x => x.email) };
     });
+  },
+  // ---- import from Google Sheets (faculty + admin) ----
+  importPeek(d) {                   // open a sheet by its link: tabs, column titles, first rows, and a guess of which column is which
+    auth_(d.token, "faculty");
+    const ss = openSource_(d.url), tabs = ss.getSheets().map(t => t.getName());
+    const tab = tabs.indexOf(d.tab) >= 0 ? d.tab : tabs[0], g = readGrid_(ss.getSheetByName(tab));
+    return { ok: true, title: ss.getName(), tabs, tab, headers: g.headers, sample: g.rows.slice(0, 6), total: g.rows.length, guess: guessMap_(g.headers) };
+  },
+  importRun(d) {                    // check (dryRun) or import a students list / scores; from a sheet link or rows uploaded from a file
+    const a = auth_(d.token, "faculty");
+    const kind = d.kind === "scores" ? "scores" : "students";
+    let grid, url = "", tab = "";
+    if (d.url) { const ss = openSource_(d.url); url = String(d.url); tab = d.tab || ss.getSheets()[0].getName(); const sh = ss.getSheetByName(tab); if (!sh) throw new Error("Tab not found: " + tab); grid = readGrid_(sh); }
+    else grid = gridFromUpload_(d.headers, d.data);
+    const cfg = importCfg_(kind, d, grid.headers);
+    if (d.dryRun) return Object.assign({ ok: true, dryRun: true }, planImport_(kind, cfg, grid));
+    return withLock_(() => {
+      const t = table_("Imports"); let rec = d.id ? t.find("id", d.id) : null;
+      if (!rec && url && d.save !== false) rec = t.all().find(r => r.url === url && r.tab === tab && r.kind === kind) || null;
+      const id = rec ? rec.id : "imp" + Date.now().toString(36);
+      const res = applyImport_(kind, id, cfg, grid, a.u);
+      const row = { name: cfg.name, kind, url: d.save === false ? "" : url, tab, map: JSON.stringify(cfg), show: kind === "scores" ? String(!!cfg.show) : "", rows: grid.rows.length, matched: res.matched, last_sync: new Date(), by: a.u, note: url ? "" : "uploaded file" };
+      if (rec) t.update(rec, row); else t.append(Object.assign({ id, created: new Date() }, row));
+      if (row.url) ensureSyncTrigger_();
+      log_(a.u, "import", kind + " '" + cfg.name + "': " + res.summary);
+      return Object.assign({ ok: true, id }, res);
+    });
+  },
+  importList(d) {
+    auth_(d.token, "faculty");
+    return { ok: true, owner: ownerEmail_(), rows: table_("Imports").all().map(importOut_).reverse() };
+  },
+  importSync(d) {                   // read a connected sheet again with the saved settings
+    const a = auth_(d.token, "faculty");
+    return withLock_(() => { const r = table_("Imports").find("id", d.id); if (!r) throw new Error("Import not found"); return Object.assign({ ok: true }, syncOne_(r, a.u)); });
+  },
+  importUpdate(d) {                 // rename, or show/hide a scores import to students
+    const a = auth_(d.token, "faculty");
+    return withLock_(() => {
+      const t = table_("Imports"), r = t.find("id", d.id); if (!r) throw new Error("Import not found");
+      const cfg = safeParse_(r.map) || {}; if (d.name) cfg.name = clean_(d.name, 60); if (d.show !== undefined) cfg.show = !!d.show;
+      t.update(r, { name: cfg.name || r.name, show: r.kind === "scores" ? String(!!cfg.show) : "", map: JSON.stringify(cfg) });
+      log_(a.u, "import", "updated '" + (cfg.name || r.name) + "'" + (d.show !== undefined ? (d.show ? ": shown to students" : ": hidden from students") : ""));
+      return { ok: true, row: importOut_(r) };
+    });
+  },
+  importRemove(d) {                 // disconnect; a scores import's scores are removed too (students added from a list stay)
+    const a = auth_(d.token, "faculty");
+    return withLock_(() => {
+      const t = table_("Imports"), r = t.find("id", d.id); if (!r) throw new Error("Import not found");
+      if (r.kind === "scores") writeScores_(r.id, []);
+      t.removeWhere(x => x.id === r.id); log_(a.u, "import", "removed '" + r.name + "'");
+      return { ok: true };
+    });
+  },
+  importView(d) {                   // every student's values for one scores import
+    auth_(d.token, "faculty");
+    const r = table_("Imports").find("id", d.id); if (!r) throw new Error("Import not found");
+    const cfg = safeParse_(r.map) || {}, st = {}; table_("Students").all().forEach(x => st[x.roll] = x);
+    const rows = r.kind !== "scores" ? [] : table_("Scores").all().filter(x => x.import_id === r.id).map(x => {
+      const s = st[x.email]; return { email: x.email, name: s ? s.name : "", batch: s ? s.batch : "", joined: !!s, values: safeParse_(x.data) || {} };
+    });
+    return { ok: true, info: importOut_(r), columns: cfg.cols || [], rows };
   },
   setStatus(d) {
     auth_(d.token, "admin");
@@ -251,7 +320,7 @@ const ACTIONS = {
         batches: Array.from(new Set(st.map(r => String(r.batch)).filter(Boolean))).sort() },
       faculty: { total: fa.length, admins: fa.filter(r => r.role === "admin" && r.status !== "disabled").length, disabled: fa.filter(r => r.status === "disabled").length },
       signups: { pending: su.filter(r => r.status === "pending").length, rejected: su.filter(r => r.status === "rejected").length },
-      domain: ALLOWED_DOMAIN, clientId: !!GOOGLE_CLIENT_ID,
+      domain: ALLOWED_DOMAIN, studentDomains: STUDENT_DOMAINS, clientId: !!GOOGLE_CLIENT_ID,
       subs: { total: subs.length, pending: subs.filter(r => r.status === "pending").length, errors: subs.filter(r => r.status === "ai_error").length,
         toReview: subs.filter(r => r.status === "ai_graded").length } };
   },
@@ -299,7 +368,7 @@ const ACTIONS = {
   facultyAdd(d) {
     const a = auth_(d.token, "admin");
     const u = normId_(d.email || d.username);
-    if (!isNewtonEmail_(u)) throw new Error("Use their @" + ALLOWED_DOMAIN + " email");
+    if (!isAllowedEmail_(u)) throw new Error("Use their " + domainsText_() + " email");
     return withLock_(() => addStaff_(u, d.name, d.role, a.u));
   },
   facultyUpdate(d) {
@@ -442,7 +511,7 @@ function mcqRows_(role) {
 }
 function extras_(role, email) {        // everything the page needs right after sign-in, in the same trip
   const out = { mcq: mcqRows_(role) };
-  if (role === "student") out.subs = table_("Submissions").all().filter(r => r.roll === email).map(subOut_);
+  if (role === "student") { out.subs = table_("Submissions").all().filter(r => r.roll === email).map(subOut_); out.scores = scoresFor_(email, false); }
   return out;
 }
 function subOut_(r) {
@@ -450,6 +519,145 @@ function subOut_(r) {
     answer: r.answer, status: r.status, aiScore: r.ai_score === "" ? null : +r.ai_score, aiFeedback: safeParse_(r.ai_feedback),
     finalScore: r.final_score === "" ? null : +r.final_score, facultyScore: r.faculty_score === "" ? null : +r.faculty_score,
     facultyComment: r.faculty_comment, gradedBy: r.graded_by };
+}
+
+// ---------------- import helpers ----------------
+const IMPORT_MAX_ROWS = 5000, IMPORT_MAX_COLS = 40;
+function openSource_(url) {
+  const u = String(url || "").trim();
+  const m = u.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{20,})/) || u.match(/^([a-zA-Z0-9_-]{30,})$/);
+  if (!m) throw new Error("Paste the full link of a Google Sheet (it looks like https://docs.google.com/spreadsheets/d/...). If you have an Excel file, use Upload a file instead.");
+  try { return SpreadsheetApp.openById(m[1]); }
+  catch (e) {
+    throw new Error("SQL Quest can't open that sheet. In the sheet, click Share and add " + ownerEmail_() + " as a Viewer (or set General access to 'Anyone with the link'), then try again. If it's an .xlsx file in Drive, open it and use File > Save as Google Sheets first.");
+  }
+}
+function readGrid_(sh) {             // what people see in the sheet: header row (first row with 2+ filled cells) and the rows under it
+  const vals = sh.getDataRange().getDisplayValues();
+  let h = 0; while (h < vals.length && vals[h].filter(v => String(v).trim() !== "").length < 2) h++;
+  if (h >= vals.length) throw new Error("That tab looks empty. It needs a header row (column titles) and rows under it.");
+  return gridFromUpload_(vals[h], vals.slice(h + 1));
+}
+function gridFromUpload_(headers, data) {
+  if (!Array.isArray(headers) || !Array.isArray(data)) throw new Error("No rows to import");
+  const seen = {}, hs = headers.slice(0, IMPORT_MAX_COLS).map((x, i) => {
+    let t = clean_(String(x == null ? "" : x).replace(/\s+/g, " ").trim(), 60) || "Column " + (i + 1);
+    while (seen[t.toLowerCase()]) t += " (2)"; seen[t.toLowerCase()] = 1; return t;
+  });
+  const rows = data.filter(r => Array.isArray(r) && r.some(v => String(v == null ? "" : v).trim() !== "")).map(r => hs.map((_, j) => String(r[j] == null ? "" : r[j]).trim().slice(0, 200)));   // values keep a leading - or + (e.g. -2 marks); they are only ever shown as text
+  if (rows.length > IMPORT_MAX_ROWS) throw new Error("That's " + rows.length + " rows. Import at most " + IMPORT_MAX_ROWS + " at a time.");
+  return { headers: hs, rows };
+}
+function guessMap_(hs) {              // best guess of which column holds what, from the column titles
+  const f = (re) => { const i = hs.findIndex(h => re.test(h)); return i < 0 ? "" : hs[i]; };
+  const email = f(/e-?mail|mail ?id/i), roll = f(/roll|enrol|enroll|reg(istration)?\.? ?(no|num|id)|student ?id|usn|prn/i);
+  return { email, name: f(/^(student|full|candidate)?\s*name$|name of|^name/i), batch: f(/batch|section|cohort|class|group|division/i), rollNo: roll,
+    key: email ? "email" : roll ? "roll_no" : "email", keyCol: email || roll };
+}
+function importCfg_(kind, d, hs) {    // checks the chosen columns exist in the sheet
+  const has = (c) => c && hs.indexOf(c) >= 0, m = d.map || {};
+  const name = clean_(d.name || "", 60) || (kind === "scores" ? "Scores" : "Students list");
+  if (kind === "students") {
+    if (!has(m.email)) throw new Error("Choose the column that has the student emails");
+    return { name, email: m.email, name_col: has(m.name) ? m.name : "", batch: has(m.batch) ? m.batch : "", rollNo: has(m.rollNo) ? m.rollNo : "" };
+  }
+  const key = m.key === "roll_no" ? "roll_no" : "email";
+  if (!has(m.keyCol)) throw new Error("Choose the column used to match students (" + (key === "email" ? "email" : "roll no") + ")");
+  const allCols = !!m.allCols || !Array.isArray(m.cols);   // "all columns": columns added to the sheet later come in at the next sync too
+  const cols = (allCols ? hs : m.cols).filter(c => has(c) && c !== m.keyCol);
+  if (!cols.length) throw new Error("Choose at least one column of scores to bring in");
+  return { name, key, keyCol: m.keyCol, cols, allCols, show: d.show !== false };
+}
+function planImport_(kind, cfg, g) {  // works out what an import would do, without changing anything
+  const ix = (c) => g.headers.indexOf(c), skipped = [], fac = {}, stu = {}, byRoll = {};
+  table_("Faculty").all().forEach(r => fac[r.username] = 1);
+  table_("Students").all().forEach(r => { stu[r.roll] = r; if (String(r.roll_no).trim()) byRoll[String(r.roll_no).trim().toLowerCase()] = r.roll; });
+  if (kind === "students") {
+    const out = [], seen = {}; let add = 0, upd = 0;
+    g.rows.forEach((r, i) => {
+      const n = i + 2, email = normId_(r[ix(cfg.email)]);
+      const x = { email, name: cfg.name_col ? r[ix(cfg.name_col)] : "", batch: cfg.batch ? r[ix(cfg.batch)] : "", rollNo: cfg.rollNo ? r[ix(cfg.rollNo)] : "" };
+      if (!email) return skipped.push({ row: n, reason: "no email" });
+      if (!isAllowedEmail_(email)) return skipped.push({ row: n, email, reason: "not a " + domainsText_() + " email" });
+      if (fac[email]) return skipped.push({ row: n, email, reason: "is a faculty/admin account" });
+      if (seen[email]) return skipped.push({ row: n, email, reason: "repeated email" });
+      seen[email] = 1; out.push(x); stu[email] ? upd++ : add++;
+    });
+    return { rowsIn: g.rows.length, add, update: upd, skipped, valid: out, matched: out.length, summary: add + " new, " + upd + " updated, " + skipped.length + " skipped", sample: out.slice(0, 5) };
+  }
+  const recs = [], seen = {}; let joined = 0, later = 0;
+  g.rows.forEach((r, i) => {
+    const n = i + 2, raw = String(r[ix(cfg.keyCol)] || "").trim();
+    if (!raw) return skipped.push({ row: n, reason: "no " + (cfg.key === "email" ? "email" : "roll no") });
+    let email = cfg.key === "email" ? normId_(raw) : byRoll[raw.toLowerCase()];
+    if (!email) return skipped.push({ row: n, reason: "roll no " + raw + " doesn't match any student (add students first, with roll nos)" });
+    if (!isAllowedEmail_(email)) return skipped.push({ row: n, email, reason: "not a " + domainsText_() + " email" });
+    if (seen[email]) return skipped.push({ row: n, email, reason: "repeated student" });
+    seen[email] = 1; const data = {}; cfg.cols.forEach(c => data[c] = r[ix(c)]);
+    recs.push({ email, data }); stu[email] ? joined++ : later++;
+  });
+  return { rowsIn: g.rows.length, students: recs.length, joined, later, skipped, valid: recs, matched: joined,
+    summary: recs.length + " students (" + joined + " already on SQL Quest, " + later + " not signed in yet), " + skipped.length + " skipped",
+    sample: recs.slice(0, 5).map(x => Object.assign({ email: x.email }, x.data)) };
+}
+function applyImport_(kind, id, cfg, g, by) {   // caller holds the lock
+  const p = planImport_(kind, cfg, g);
+  if (kind === "students") { addStudents_(p.valid, by, true); bumpBoard_(); }
+  else writeScores_(id, p.valid);
+  const out = Object.assign({}, p); delete out.valid; out.skipped = p.skipped.slice(0, 200); out.skippedCount = p.skipped.length;
+  return out;
+}
+function addStudents_(rows, by, fromImport) {   // adds or updates students by email (caller holds the lock); faculty emails are skipped
+  const t = table_("Students"), fac = table_("Faculty"), su = table_("Signups"); let added = 0, updated = 0; const skipped = [];
+  rows.forEach(x => {
+    if (fac.find("username", x.email)) { skipped.push({ email: x.email, reason: "faculty" }); return; }
+    const cur = t.find("roll", x.email);
+    if (cur) {
+      const patch = { name: clean_(x.name || cur.name, 60), batch: clean_(x.batch || cur.batch, 30), roll_no: clean_(x.rollNo || cur.roll_no, 30) };
+      if (patch.name !== String(cur.name) || patch.batch !== String(cur.batch) || patch.roll_no !== String(cur.roll_no)) t.update(cur, patch);
+      updated++;
+    } else { t.append({ roll: x.email, name: clean_(x.name || x.email.split("@")[0], 60), batch: clean_(x.batch || "", 30), roll_no: clean_(x.rollNo || "", 30), status: "active", created: new Date() }); added++; }
+    const p = su.find("email", x.email); if (p && p.status !== "approved") su.update(p, { status: "approved", decision: "student", decided_by: by, decided_at: new Date() });
+  });
+  return { added, updated, skipped };
+}
+function writeScores_(id, recs) {     // replaces one import's rows in the Scores tab in a single write (fast even for thousands of rows)
+  const sh = sheet_(SpreadsheetApp.getActiveSpreadsheet(), "Scores"), w = SHEETS.Scores.length, n = sh.getLastRow();
+  const keep = n > 1 ? sh.getRange(2, 1, n - 1, w).getValues().filter(r => String(r[0]) !== "" && String(r[1]) !== id) : [];
+  const now = new Date(), rows = keep.concat(recs.map(x => [x.email, id, JSON.stringify(x.data), now])).map(r => r.map(cell_));
+  if (n > 1) sh.getRange(2, 1, n - 1, w).clearContent();
+  if (rows.length) sh.getRange(2, 1, rows.length, w).setValues(rows);
+}
+function scoresFor_(email, all) {     // one student's imported scores (students only see imports marked "show")
+  const imps = {}; table_("Imports").all().forEach(r => { if (r.kind === "scores" && (all || String(r.show) === "true")) imps[r.id] = r; });
+  if (!Object.keys(imps).length) return [];
+  const sh = sheet_(SpreadsheetApp.getActiveSpreadsheet(), "Scores"), n = sh.getLastRow(); if (n < 2) return [];
+  const col = sh.getRange(2, 1, n - 1, 1).getValues(), out = [];
+  for (let i = 0; i < col.length; i++) if (String(col[i][0]) === email) {
+    const r = sh.getRange(i + 2, 1, 1, SHEETS.Scores.length).getValues()[0], imp = imps[r[1]]; if (!imp) continue;
+    const cfg = safeParse_(imp.map) || {}, data = safeParse_(r[2]) || {};
+    out.push({ id: imp.id, name: imp.name, shown: String(imp.show) === "true", updated: imp.last_sync ? new Date(imp.last_sync).toISOString() : "", items: (cfg.cols || Object.keys(data)).filter(c => data[c] !== undefined).map(c => [c, data[c]]) });
+  }
+  return out;
+}
+function importOut_(r) {
+  return { id: r.id, name: r.name, kind: r.kind, url: r.url, tab: r.tab, show: String(r.show) === "true", rows: +r.rows || 0, matched: +r.matched || 0,
+    lastSync: r.last_sync ? new Date(r.last_sync).toISOString() : "", by: r.by, note: r.note, map: safeParse_(r.map) || {} };
+}
+function syncOne_(r, by) {            // caller holds the lock
+  if (!r.url) throw new Error("This was imported from an uploaded file. Upload the file again to update it.");
+  const ss = openSource_(r.url), sh = ss.getSheetByName(r.tab) || ss.getSheets()[0], g = readGrid_(sh), cfg = safeParse_(r.map) || {};
+  const res = applyImport_(r.kind, r.id, importCfg_(r.kind, { name: cfg.name || r.name, show: cfg.show, map: r.kind === "students" ? { email: cfg.email, name: cfg.name_col, batch: cfg.batch, rollNo: cfg.rollNo } : cfg }, g.headers), g, by);
+  table_("Imports").update(r, { rows: g.rows.length, matched: res.matched, last_sync: new Date() });
+  log_(by, "import", "synced '" + r.name + "': " + res.summary);
+  return res;
+}
+function syncImports() {              // runs every hour (trigger made when the first sheet is connected): re-reads every connected sheet
+  withLock_(() => table_("Imports").all().filter(r => r.url).forEach(r => { try { syncOne_(r, "auto-sync"); } catch (e) { log_("auto-sync", "import", "'" + r.name + "' failed: " + (e && e.message || e)); } }));
+}
+function ownerEmail_() { return prop_("OWNER_EMAIL") || OWNER_EMAIL; }
+function ensureSyncTrigger_() {
+  try { if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === "syncImports")) ScriptApp.newTrigger("syncImports").timeBased().everyHours(1).create(); } catch (e) { }
 }
 
 // ---------------- setup ----------------
@@ -553,7 +761,7 @@ function auth_(tok, need) {
   return p;
 }
 function sign_(s) { return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(s, prop_("SECRET") || "")).replace(/=+$/, ""); }
-function verifyGoogle_(cred) {          // asks Google to check the sign-in token; only verified @newtonschool.co Workspace accounts pass
+function verifyGoogle_(cred) {          // asks Google to check the sign-in token; only verified Workspace accounts of the allowed domains pass
   cred = String(cred || "");
   if (!cred || cred.length > 5000) throw new Error("Google sign-in failed. Please try again.");
   const res = UrlFetchApp.fetch("https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(cred), { muteHttpExceptions: true });
@@ -563,11 +771,14 @@ function verifyGoogle_(cred) {          // asks Google to check the sign-in toke
   if (t.iss !== "accounts.google.com" && t.iss !== "https://accounts.google.com") throw new Error("Google sign-in could not be verified.");
   if (!(Number(t.exp) * 1000 > Date.now())) throw new Error("Your Google sign-in expired. Please sign in again.");
   const email = String(t.email || "").toLowerCase();
-  if (String(t.email_verified) !== "true" || !isNewtonEmail_(email) || t.hd !== ALLOWED_DOMAIN)
-    throw new Error("SQL Quest is only for Newton School. Please sign in with your @" + ALLOWED_DOMAIN + " Google account.");
+  const dom = email.split("@")[1] || "";
+  if (String(t.email_verified) !== "true" || !isAllowedEmail_(email) || !t.hd || (dom === ALLOWED_DOMAIN && t.hd !== ALLOWED_DOMAIN))
+    throw new Error("SQL Quest is only for Newton School. Please sign in with your " + domainsText_() + " Google account.");
   return { email, name: clean_(t.name || email.split("@")[0], 60) };
 }
-function isNewtonEmail_(e) { return /^[a-z0-9._%+\-]+@[a-z0-9.\-]+$/.test(e) && e.slice(-(ALLOWED_DOMAIN.length + 1)) === "@" + ALLOWED_DOMAIN; }
+function isAllowedEmail_(e) { return /^[a-z0-9._%+\-]+@[a-z0-9.\-]+$/.test(e) && [ALLOWED_DOMAIN].concat(STUDENT_DOMAINS).indexOf(e.split("@")[1]) >= 0; }
+function isAutoStudent_(e) { return isAllowedEmail_(e) && STUDENT_DOMAINS.indexOf(e.split("@")[1]) >= 0; }
+function domainsText_() { return [ALLOWED_DOMAIN].concat(STUDENT_DOMAINS).map(x => "@" + x).join(" or "); }
 function addStaff_(email, name, role, by, fromSignup) {   // creates or upgrades a faculty/admin account (caller holds the lock)
   if (table_("Students").find("roll", email)) throw new Error(email + " is a student. Delete the student account first, then add them as staff.");
   const t = table_("Faculty"), cur = t.find("username", email), r = role === "admin" ? "admin" : "faculty";

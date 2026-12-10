@@ -32,7 +32,7 @@ async def main():
         await pg.goto(url + "#/login"); await pg.wait_for_selector(".loginbox h2")
         t = await pg.inner_text("main"); check("isn't connected in this copy" in t and await pg.locator("main a[href^='https']").count() == 0, "offline copy: the sign-in address explains there are no accounts, no jump to GitHub")
         await pg.goto(url + "#/welcome"); await pg.click("#wl-student")
-        await pg.fill("#pf-name", "Test Bot"); await pg.click("#pf-save"); await pg.wait_for_selector(".hero")
+        await pg.fill("#pf-name", "Test Bot"); await pg.click("#pf-save"); await pg.wait_for_selector(".dhero")
         await pg.wait_for_function("document.querySelector('#engine').className==='ok'", timeout=40000)
         res = await pg.evaluate("""async () => { const X = window.__SQLQ; const bad = [];
           for (const q of X.QS) { const e = await X.expected(q); if (!e.ok || !e.rows.length || !X.compare(q, e, e).pass) bad.push(q.id); } return [X.QS.length, bad]; }""")

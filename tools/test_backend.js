@@ -152,5 +152,86 @@ ok(call(Q, { action: "studentsBulk", token: qa.token, rolls: ["q2@newtonschool.c
   && call(Q, { action: "me", token: q1.token }).state.mark === "after-delete" && Q.__sheets.Students.rows.find(r => r[0] === "q11@newtonschool.co")[23] !== "after-delete", "rows moving after a delete: saves still land on the right student");
 ok(call(Q, { action: "student", token: qa.token, roll: "q10@newtonschool.co" }).state.mark === "after-delete", "student detail (and view-as-student) still sees full progress");
 
+// ---- @nst.rishihood.com students get in automatically ----
+{
+  const R = makeContext(); const ra = glogin(R, ADMIN, { name: "Omkar Gokhale" });
+  const st = glogin(R, "aarav.shah@nst.rishihood.com", { name: "Aarav Shah" });
+  ok(st.ok && st.role === "student" && st.token && !st.pending && st.profile.email === "aarav.shah@nst.rishihood.com", "an @nst.rishihood.com account signs in as a student straight away");
+  ok(R.__sheets.Students.rows.filter(r => r[0] === "aarav.shah@nst.rishihood.com").length === 1 && R.__sheets.Signups.rows.length === 1, "it is added to the Students tab once (not to Signups)");
+  ok(glogin(R, "aarav.shah@nst.rishihood.com").ok && R.__sheets.Students.rows.filter(r => r[0] === "aarav.shah@nst.rishihood.com").length === 1, "signing in again uses the same row");
+  ok(call(R, { action: "saveState", token: st.token, state: { mark: "rh" }, summary: { xp: 15 } }).ok && call(R, { action: "me", token: st.token }).state.mark === "rh", "their progress saves like any student");
+  ok(/only for Newton School/.test(glogin(R, "fake@nst.rishihood.com", { hd: "" }).error || ""), "a non-Workspace account with an nst.rishihood.com email is refused");
+  ok(/only for Newton School/.test(glogin(R, "x@rishihood.com").error || "") && /only for Newton School/.test(glogin(R, "x@nst.rishihood.com.evil.in").error || ""), "other rishihood or look-alike domains are refused");
+  call(R, { action: "setStatus", token: ra.token, roll: "aarav.shah@nst.rishihood.com", status: "disabled" });
+  ok(/disabled/.test(glogin(R, "aarav.shah@nst.rishihood.com").error || ""), "admin can still block an auto-added student (Disable)");
+  ok(call(R, { action: "rosterAdd", token: ra.token, rows: [{ email: "meera.iyer@nst.rishihood.com", name: "Meera Iyer", batch: "2027-B", rollNo: "RH01" }] }).added === 1
+    && glogin(R, "meera.iyer@nst.rishihood.com").profile.batch === "2027-B", "admin can pre-add nst.rishihood.com students with a batch");
+  ok(call(R, { action: "facultyAdd", token: ra.token, email: "mentor@nst.rishihood.com", name: "Mentor", role: "faculty" }).ok && glogin(R, "mentor@nst.rishihood.com").role === "faculty", "an nst.rishihood.com person added as faculty signs in as faculty, not student");
+  ok(glogin(R, "new.staff@newtonschool.co").pending, "@newtonschool.co accounts still wait for admin approval");
+}
+
+// ---- import from Google Sheets ----
+{
+  const LIST_ID = "1ClassListSheetForTests0000000000", MARKS_ID = "1MarksSheetForTests00000000000000";
+  const external = {
+    [LIST_ID]: { title: "Class list", tabs: { "Sheet1": [["", "", ""], ["Sr", "Student Name", "Mail ID", "Section", "Roll Number"],
+      ["1", "Kabir Rao", "Kabir.Rao@nst.rishihood.com", "2027-A", "RH101"], ["2", "Isha Nair", "isha.nair@nst.rishihood.com", "2027-B", "RH102"],
+      ["3", "Gmail Guy", "guy@gmail.com", "2027-B", "RH103"], ["4", "Omkar", "omkar.gokhale@newtonschool.co", "", ""], ["5", "Kabir again", "kabir.rao@nst.rishihood.com", "", ""], ["", "", "", "", ""]] } },
+    [MARKS_ID]: { title: "Marks", tabs: { "Mock 1": [["Roll Number", "Name", "SQL (40)", "Aptitude", "Remark"], ["RH101", "Kabir", "34", "-2", "=cmd|' /C calc'!A0"], ["RH102", "Isha", "28", "20", "Good"], ["RH999", "Nobody", "1", "1", ""]] } },
+  };
+  const R = makeContext({ external }); const A = glogin(R, ADMIN, { name: "Omkar Gokhale" });
+  const F = (() => { call(R, { action: "facultyAdd", token: A.token, email: "prof.x@newtonschool.co", name: "Prof X", role: "faculty" }); return glogin(R, "prof.x@newtonschool.co"); })();
+  const url = id => "https://docs.google.com/spreadsheets/d/" + id + "/edit#gid=0";
+  const st = glogin(R, "sana.khan@nst.rishihood.com", { name: "Sana Khan" });
+  ok(call(R, { action: "importPeek", token: st.token, url: url(LIST_ID) }).error === "Faculty login required", "students can't use the import tools");
+  ok(/full link of a Google Sheet/.test(call(R, { action: "importPeek", token: F.token, url: "hello" }).error), "a bad link gets a clear message");
+  ok(/Share.*owner@example.com/.test(call(R, { action: "importPeek", token: F.token, url: url("1NotSharedSheet0000000000000000000") }).error), "a sheet that isn't shared says who to share it with");
+  const pk = call(R, { action: "importPeek", token: F.token, url: url(LIST_ID) });
+  ok(pk.ok && pk.headers.join("|") === "Sr|Student Name|Mail ID|Section|Roll Number" && pk.total === 5 && pk.tabs[0] === "Sheet1", "peek finds the header row (skipping blank rows) and counts rows");
+  ok(pk.guess.email === "Mail ID" && pk.guess.name === "Student Name" && pk.guess.batch === "Section" && pk.guess.rollNo === "Roll Number", "peek guesses which column is which");
+  const smap = { email: "Mail ID", name: "Student Name", batch: "Section", rollNo: "Roll Number" };
+  const dry = call(R, { action: "importRun", token: F.token, kind: "students", url: url(LIST_ID), map: smap, dryRun: true });
+  ok(dry.ok && dry.add === 2 && dry.update === 0 && dry.skipped.length === 3 && !R.__sheets.Students.rows.some(r => r[0] === "kabir.rao@nst.rishihood.com"), "check shows 2 new + 3 skipped and changes nothing");
+  ok(dry.skipped.map(x => x.reason).join(";").match(/not a .*email.*faculty.*repeated/), "skip reasons: wrong domain, faculty account, repeated email");
+  const imp = call(R, { action: "importRun", token: F.token, kind: "students", name: "Class list", url: url(LIST_ID), map: smap });
+  ok(imp.ok && imp.add === 2 && R.__sheets.Students.rows.find(r => r[0] === "kabir.rao@nst.rishihood.com")[2] === "2027-A", "faculty imports students from a sheet (email lower-cased, batch set)");
+  ok(R.__sheets.Imports.rows.length === 2 && R.__triggers.indexOf("syncImports") >= 0, "the sheet is saved as a connection and hourly auto-sync is switched on");
+  ok(glogin(R, "kabir.rao@nst.rishihood.com").profile.rollNo === "RH101", "an imported student signs in with their batch and roll no already set");
+  // scores by roll no
+  const sm = { key: "roll_no", keyCol: "Roll Number", allCols: false, cols: ["SQL (40)", "Aptitude", "Remark"] };
+  const sd = call(R, { action: "importRun", token: F.token, kind: "scores", name: "Mock test 1", url: url(MARKS_ID), tab: "Mock 1", map: sm, dryRun: true });
+  ok(sd.ok && sd.students === 2 && sd.skipped.length === 1 && /doesn't match/.test(sd.skipped[0].reason), "scores check matches by roll no and flags unknown roll nos");
+  const si = call(R, { action: "importRun", token: F.token, kind: "scores", name: "Mock test 1", url: url(MARKS_ID), tab: "Mock 1", map: sm, show: true });
+  ok(si.ok && R.__sheets.Scores.rows.length === 3, "scores are stored, one row per student");
+  const k = glogin(R, "kabir.rao@nst.rishihood.com"), ks = k.extras.scores;
+  ok(ks.length === 1 && ks[0].name === "Mock test 1" && ks[0].items[0][0] === "SQL (40)" && ks[0].items[0][1] === "34", "the student gets their scores with sign-in (no extra trip)");
+  ok(ks[0].items[1][1] === "-2" && R.__sheets.Scores.rows.slice(1).every(r => String(r[2]).charAt(0) === "{"), "a negative mark keeps its sign; formula-like text stays plain text inside the stored data");
+  ok(call(R, { action: "student", token: F.token, roll: "isha.nair@nst.rishihood.com" }).scores[0].items[0][1] === "28", "faculty see a student's scores on their page");
+  const lst = call(R, { action: "importList", token: F.token });
+  ok(lst.ok && lst.owner === "owner@example.com" && lst.rows.length === 2 && lst.rows[0].kind === "scores" && lst.rows[0].show, "faculty see connected sheets and which account to share with");
+  const sid = lst.rows[0].id;
+  ok(call(R, { action: "importUpdate", token: F.token, id: sid, show: false }).ok && glogin(R, "kabir.rao@nst.rishihood.com").extras.scores.length === 0, "hiding an import hides it from students");
+  ok(call(R, { action: "student", token: F.token, roll: "kabir.rao@nst.rishihood.com" }).scores.length === 1, "...but faculty still see it");
+  // sync picks up edits; re-import replaces rather than duplicates
+  external[MARKS_ID].tabs["Mock 1"][1][2] = "38";
+  const sy = call(R, { action: "importSync", token: F.token, id: sid });
+  ok(sy.ok && R.__sheets.Scores.rows.length === 3 && call(R, { action: "importView", token: F.token, id: sid }).rows.find(x => x.email === "kabir.rao@nst.rishihood.com").values["SQL (40)"] === "38", "Sync now picks up edited marks without duplicating rows");
+  const v = call(R, { action: "importView", token: F.token, id: sid });
+  ok(v.ok && v.columns.length === 3 && v.rows.length === 2 && v.rows[0].name, "faculty can view all students' values for an import");
+  // scores by email from an uploaded file (no sheet link)
+  const up = call(R, { action: "importRun", token: A.token, kind: "scores", name: "Attendance", headers: ["Email", "Attendance %"], data: [["kabir.rao@nst.rishihood.com", "92%"], ["new.kid@nst.rishihood.com", "80%"], ["x@gmail.com", "1"]], map: { key: "email", keyCol: "Email", allCols: true } });
+  ok(up.ok && up.students === 2 && up.later === 1 && up.skippedCount === 1, "uploaded-file scores match by email; students who haven't signed in yet are kept for later");
+  ok(glogin(R, "new.kid@nst.rishihood.com").extras.scores.find(x => x.name === "Attendance").items[0][1] === "80%", "a student who signs in later sees scores imported before they joined");
+  ok(/uploaded file/.test(call(R, { action: "importSync", token: A.token, id: up.id }).error || ""), "an uploaded-file import can't be synced (asks to upload again)");
+  // remove
+  ok(call(R, { action: "importRemove", token: F.token, id: sid }).ok && !R.__sheets.Scores.rows.slice(1).some(r => r[1] === sid) && R.__sheets.Scores.rows.slice(1).filter(r => r[0]).length === 2, "removing a scores import removes only its scores");
+  ok(R.__sheets.Students.rows.some(r => r[0] === "kabir.rao@nst.rishihood.com"), "students added from a list stay when things are disconnected");
+  // auto sync
+  external[LIST_ID].tabs["Sheet1"].push(["6", "Late Joiner", "late.joiner@nst.rishihood.com", "2027-C", "RH106"]);
+  R.syncImports();
+  ok(R.__sheets.Students.rows.some(r => r[0] === "late.joiner@nst.rishihood.com"), "the hourly auto-sync adds students newly typed into the connected sheet");
+  ok(/Choose the column/.test(call(R, { action: "importRun", token: F.token, kind: "students", url: url(LIST_ID), map: { email: "Nope" }, dryRun: true }).error), "a wrong column choice gets a clear message");
+}
+
 console.log(fails ? fails + " FAILED" : "ALL PASSED");
 process.exit(fails ? 1 : 0);
